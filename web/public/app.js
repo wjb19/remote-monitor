@@ -2,9 +2,11 @@
 
 const MARKER_ICON = {
   gateway: "📡",
+  station: "📡",
   camera: "📷",
   sensor: "📟",
   spring: "💧",
+  tree: "🌳",
   water: "🌊",
   trail: "🥾",
   interest: "📍",
@@ -15,14 +17,18 @@ const MARKER_ICON = {
 
 let cachedStatus = null;
 let cachedMetrics = [];
+let cachedStations = [];
 let map = null;
 let gpsLayer = null;
 let featureLayer = null;
+let stationLayer = null;
 let featureMarkers = new Map();
+let stationMarkers = new Map();
 let mapReady = false;
 let draftMarker = null;
 let mapUserMoved = false;
 let lastGatewayFocusKey = "";
+let stationUiReady = false;
 
 const SERIES_COLORS = ["#7dcea0", "#e6c07b", "#7aa2ce", "#c4a35a", "#d08770", "#a3be8c", "#b48ead", "#88c0d0"];
 const SERIES_PREF_KEY = "rmlab.series.layout";
@@ -93,28 +99,41 @@ function tk1Body(status) {
 
 /* -------- tabs -------- */
 
+function activateTab(id) {
+  document.querySelectorAll(".tab").forEach((t) => {
+    const on = t.dataset.tab === id;
+    t.classList.toggle("active", on);
+    t.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    const on = panel.id === `tab-${id}`;
+    panel.classList.toggle("active", on);
+    panel.hidden = !on;
+  });
+  if (id === "map") ensureMap();
+  if (id === "series") loadSeriesTab();
+  if (id === "lora") loadLoraTab();
+  if (id === "photos") loadPhotosTab();
+  if (id === "events") loadEventsTab();
+  if (id === "reports") loadReportsTab();
+  if (id === "cameras") {
+    loadCameras();
+    if (cachedStatus) renderEdgeEvents(cachedStatus.edge_events || []);
+  }
+  if (id === "hub") {
+    loadCameras();
+    if (cachedStatus) renderHub(cachedStatus);
+  }
+  if (String(id).startsWith("station") && cachedStatus) {
+    renderStationPanel(id, cachedStatus);
+  }
+}
+
 function bindTabs() {
-  const tabs = Array.from(document.querySelectorAll(".tab"));
-  tabs.forEach((tab) => {
-    tab.addEventListener("click", () => {
-      const id = tab.dataset.tab;
-      tabs.forEach((t) => {
-        const on = t === tab;
-        t.classList.toggle("active", on);
-        t.setAttribute("aria-selected", on ? "true" : "false");
-      });
-      document.querySelectorAll(".tab-panel").forEach((panel) => {
-        const on = panel.id === `tab-${id}`;
-        panel.classList.toggle("active", on);
-        panel.hidden = !on;
-      });
-      if (id === "map") ensureMap();
-      if (id === "series") loadSeriesTab();
-      if (id === "cameras") {
-        loadCameras();
-        if (cachedStatus) renderEdgeEvents(cachedStatus.edge_events || []);
-      }
-    });
+  document.querySelector(".tabs").addEventListener("click", (ev) => {
+    const tab = ev.target.closest(".tab");
+    if (!tab || !tab.dataset.tab) return;
+    activateTab(tab.dataset.tab);
   });
 }
 
@@ -197,10 +216,13 @@ function fmtAmbient(c) {
 
 function preferMetrics(metrics) {
   const preferred = [
+    "lora_e5.temperature_c",
+    "node.temperature_c",
     "tk1.tboard_c",
     "jetson.tboard_c",
     "tk1.tcpu_c",
     "jetson.tcpu_c",
+    "lora_e5.vdd_v",
     "jetson.voltage_in",
     "tk1.supply_current_a",
   ];
@@ -276,6 +298,8 @@ async function loadSeriesTab() {
       ? metrics.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("")
       : `<option value="">No metrics yet</option>`;
     if (current && metrics.includes(current)) select.value = current;
+    else if (metrics.includes("lora_e5.temperature_c")) select.value = "lora_e5.temperature_c";
+    else if (metrics.includes("node.temperature_c")) select.value = "node.temperature_c";
     else if (metrics.includes("tk1.tboard_c")) select.value = "tk1.tboard_c";
     else if (metrics.includes("jetson.tboard_c")) select.value = "jetson.tboard_c";
     else if (metrics.includes("jetson.voltage_in")) select.value = "jetson.voltage_in";
@@ -287,57 +311,47 @@ async function loadSeriesTab() {
   await refreshSeriesView();
 }
 
+function stationLatestTemp(station) {
+  const board = station.latest && station.latest.tboard_c;
+  const cpu = station.latest && station.latest.tcpu_c;
+  return {
+    board: metricValue(board),
+    cpu: metricValue(cpu),
+    seen: board && board.ts ? board.ts : cpu && cpu.ts ? cpu.ts : null,
+  };
+}
+
 function renderAmbient(status) {
   const root = document.getElementById("ambient-cards");
   if (!root) return;
   const tel = (status && status.telemetry) || {};
-  const jTherm = jetsonBody(status).thermal || {};
-  const tk1 = tk1Body(status);
-  const tkTherm = tk1.thermal || {};
-  const jetBoard =
-    metricValue(tel.jetson_tboard_c) ??
-    (jTherm.tboard_c != null ? Number(jTherm.tboard_c) : null);
-  const jetCpu =
-    metricValue(tel.jetson_tcpu_c) ??
-    (jTherm.tcpu_c != null ? Number(jTherm.tcpu_c) : null);
-  const tkBoard =
-    metricValue(tel.tk1_tboard_c) ??
-    (tkTherm.tboard_c != null
-      ? Number(tkTherm.tboard_c)
-      : tk1.supply && tk1.supply.tboard_c != null
-        ? Number(tk1.supply.tboard_c)
-        : null);
-  const tkCpu =
-    metricValue(tel.tk1_tcpu_c) ??
-    (tkTherm.tcpu_c != null
-      ? Number(tkTherm.tcpu_c)
-      : tk1.supply && tk1.supply.tcpu_c != null
-        ? Number(tk1.supply.tcpu_c)
-        : null);
-  root.innerHTML = [
-    card("Jetson ambient", [
-      ["AO-therm", fmtAmbient(jetBoard)],
-      ["CPU-therm", fmtAmbient(jetCpu)],
-      ["Role", "furthest from CPU / room proxy"],
+  const e5Temp = metricValue(tel.lora_e5_temperature_c);
+  const e5Vdd = metricValue(tel.lora_e5_vdd_v);
+  const cards = [
+    card("LoRa-E5 die", [
+      ["Temperature", fmtAmbient(e5Temp)],
+      ["VDDA", e5Vdd == null ? "—" : `${e5Vdd.toFixed(2)} V`],
+      ["Metric", "lora_e5.temperature_c"],
       [
         "Seen",
-        tel.jetson_tboard_c
-          ? new Date(tel.jetson_tboard_c.ts * 1000).toLocaleTimeString()
+        tel.lora_e5_temperature_c
+          ? new Date(tel.lora_e5_temperature_c.ts * 1000).toLocaleTimeString()
           : "—",
       ],
     ]),
-    card("TK1 ambient", [
-      ["Tboard_tegra", fmtAmbient(tkBoard)],
-      ["CPU-therm", fmtAmbient(tkCpu)],
-      ["Role", "furthest from CPU / room proxy"],
-      [
-        "Seen",
-        tel.tk1_tboard_c
-          ? new Date(tel.tk1_tboard_c.ts * 1000).toLocaleTimeString()
-          : "—",
-      ],
-    ]),
-  ].join("");
+  ];
+  (status.stations || cachedStations || []).forEach((station) => {
+    const temps = stationLatestTemp(station);
+    cards.push(
+      card(escapeHtml(station.label || station.id), [
+        ["Board", fmtAmbient(temps.board)],
+        ["CPU", fmtAmbient(temps.cpu)],
+        ["Platform", escapeHtml(station.platform_label || station.platform || "—")],
+        ["Seen", temps.seen ? new Date(temps.seen * 1000).toLocaleTimeString() : "—"],
+      ])
+    );
+  });
+  root.innerHTML = cards.join("");
 }
 
 async function refreshSeriesView() {
@@ -479,36 +493,686 @@ function bindSeries() {
   document.getElementById("series-rows").addEventListener("change", refreshSeriesMatrix);
 }
 
+/* -------- reports -------- */
+
+let reportsBound = false;
+let reportPool = { events: [], photos: [], snippets: { events: {}, photos: {} } };
+let reportUsed = new Set();
+
+function toDatetimeLocalValue(ts) {
+  if (ts == null || !Number.isFinite(Number(ts))) return "";
+  const d = new Date(Number(ts) * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(
+    d.getMinutes()
+  )}`;
+}
+
+function fromDatetimeLocalValue(value) {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms / 1000 : null;
+}
+
+function defaultReportWindow() {
+  const end = Date.now();
+  const start = end - 24 * 3600 * 1000;
+  return { start: start / 1000, end: end / 1000 };
+}
+
+function bindReportsUi() {
+  if (reportsBound) return;
+  reportsBound = true;
+  const search = document.getElementById("report-search");
+  if (search) {
+    let timer = null;
+    search.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => refreshReportList(), 250);
+    });
+  }
+  const searchGo = document.getElementById("report-search-go");
+  if (searchGo) searchGo.addEventListener("click", () => refreshReportList());
+  const neu = document.getElementById("report-new");
+  if (neu) neu.addEventListener("click", () => resetReportEditor());
+  const form = document.getElementById("report-meta-form");
+  if (form) {
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      await saveCurrentReport();
+    });
+  }
+  const loadPool = document.getElementById("report-load-pool");
+  if (loadPool) loadPool.addEventListener("click", () => loadReportPool());
+  const del = document.getElementById("report-delete");
+  if (del) {
+    del.addEventListener("click", async () => {
+      const id = document.getElementById("report-id").value;
+      if (!id) return;
+      if (!confirm("Delete this report?")) return;
+      const res = await fetch(`/api/reports/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!res.ok) {
+        document.getElementById("report-meta-status").textContent = `HTTP ${res.status}`;
+        return;
+      }
+      resetReportEditor();
+      refreshReportList();
+    });
+  }
+}
+
+function resetReportEditor() {
+  const win = defaultReportWindow();
+  document.getElementById("report-id").value = "";
+  document.getElementById("report-title").value = "";
+  document.getElementById("report-start").value = toDatetimeLocalValue(win.start);
+  document.getElementById("report-end").value = toDatetimeLocalValue(win.end);
+  document.getElementById("report-body").value = "";
+  document.getElementById("report-meta-status").textContent = "";
+  document.getElementById("report-export-row").hidden = true;
+  reportUsed = new Set();
+  reportPool = { events: [], photos: [], snippets: { events: {}, photos: {} } };
+  document.getElementById("report-pool-events").innerHTML =
+    `<p class="muted">Set a timeline and load the pool.</p>`;
+  document.getElementById("report-pool-photos").innerHTML =
+    `<p class="muted">Tagged photos from the same window appear here.</p>`;
+  document.querySelectorAll(".report-item").forEach((el) => el.classList.remove("active"));
+}
+
+async function refreshReportList() {
+  const root = document.getElementById("report-list");
+  if (!root) return;
+  const q = (document.getElementById("report-search").value || "").trim();
+  const params = new URLSearchParams({ limit: "100" });
+  if (q) params.set("q", q);
+  try {
+    const data = await fetch(`/api/reports?${params}`).then((r) => r.json());
+    const rows = data.reports || [];
+    const active = document.getElementById("report-id").value;
+    root.innerHTML = rows.length
+      ? rows
+          .map((r) => {
+            const when = r.updated_ts
+              ? new Date(r.updated_ts * 1000).toLocaleString()
+              : "";
+            return `<button type="button" class="report-item${
+              active === r.id ? " active" : ""
+            }" data-id="${escapeHtml(r.id)}">
+              <strong>${escapeHtml(r.title || r.id)}</strong>
+              <span class="muted tiny">${escapeHtml(r.window || "")}</span>
+              <span class="muted tiny">${escapeHtml(when)}${
+              r.summary ? ` · ${escapeHtml(r.summary)}` : ""
+            }</span>
+            </button>`;
+          })
+          .join("")
+      : `<p class="muted">No reports yet.</p>`;
+    root.querySelectorAll(".report-item").forEach((btn) => {
+      btn.addEventListener("click", () => openReport(btn.dataset.id));
+    });
+  } catch (err) {
+    root.innerHTML = `<p class="bad">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function setReportExportLinks(id) {
+  const row = document.getElementById("report-export-row");
+  if (!id) {
+    row.hidden = true;
+    return;
+  }
+  row.hidden = false;
+  document.getElementById("report-export-md").href = `/api/reports/${encodeURIComponent(id)}/export.md`;
+  document.getElementById("report-export-pdf").href = `/api/reports/${encodeURIComponent(id)}/export.pdf`;
+  document.getElementById("report-export-docx").href = `/api/reports/${encodeURIComponent(
+    id
+  )}/export.docx`;
+}
+
+async function openReport(id) {
+  const status = document.getElementById("report-meta-status");
+  try {
+    const res = await fetch(`/api/reports/${encodeURIComponent(id)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    const report = data.report;
+    document.getElementById("report-id").value = report.id;
+    document.getElementById("report-title").value = report.title || "";
+    document.getElementById("report-start").value = toDatetimeLocalValue(report.start_ts);
+    document.getElementById("report-end").value = toDatetimeLocalValue(report.end_ts);
+    document.getElementById("report-body").value = report.body || "";
+    reportUsed = new Set(((report.meta && report.meta.used_ids) || []).map(String));
+    setReportExportLinks(report.id);
+    if (status) status.textContent = "Loaded";
+    await loadReportPool({ silent: true });
+    refreshReportList();
+  } catch (err) {
+    if (status) status.textContent = err.message;
+  }
+}
+
+async function loadReportPool({ silent = false } = {}) {
+  const status = document.getElementById("report-meta-status");
+  const start = fromDatetimeLocalValue(document.getElementById("report-start").value);
+  const end = fromDatetimeLocalValue(document.getElementById("report-end").value);
+  if (start == null || end == null) {
+    if (!silent && status) status.textContent = "Set start and end times";
+    return;
+  }
+  if (end < start) {
+    if (!silent && status) status.textContent = "End must be after start";
+    return;
+  }
+  if (!silent && status) status.textContent = "Loading pool…";
+  try {
+    const params = new URLSearchParams({
+      start_ts: String(start),
+      end_ts: String(end),
+      limit: "300",
+    });
+    const res = await fetch(`/api/reports/pool?${params}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    reportPool = {
+      events: data.events || [],
+      photos: data.photos || [],
+      snippets: data.snippets || { events: {}, photos: {} },
+    };
+    renderReportPool();
+    if (!silent && status) {
+      status.textContent = `${reportPool.events.length} event(s), ${reportPool.photos.length} image(s)`;
+    }
+  } catch (err) {
+    if (!silent && status) status.textContent = err.message;
+  }
+}
+
+function renderReportPool() {
+  const eventsRoot = document.getElementById("report-pool-events");
+  const photosRoot = document.getElementById("report-pool-photos");
+  const events = reportPool.events || [];
+  const photos = reportPool.photos || [];
+  eventsRoot.innerHTML = events.length
+    ? events
+        .map((ev) => {
+          const id = String(ev.id || "");
+          return `<button type="button" class="report-pool-item${
+            reportUsed.has(id) ? " used" : ""
+          }" data-kind="event" data-id="${escapeHtml(id)}">
+            <span class="kind">${escapeHtml(ev.kind || "event")}</span>
+            <span class="muted tiny">${escapeHtml(formatEventTime(ev.ts))}</span>
+            <span>${escapeHtml(ev.text || "")}</span>
+          </button>`;
+        })
+        .join("")
+    : `<p class="muted">No events in this window.</p>`;
+  photosRoot.innerHTML = photos.length
+    ? photos
+        .map((p) => {
+          const id = String(p.id);
+          const tags = (p.tags || [])
+            .filter((t) => !(t && t.kind === "system"))
+            .map((t) => (typeof t === "string" ? t : t.tag))
+            .filter(Boolean)
+            .join(", ");
+          return `<button type="button" class="report-photo-tile${
+            reportUsed.has(`photo:${id}`) ? " used" : ""
+          }" data-kind="photo" data-id="${escapeHtml(id)}">
+            <img src="${escapeHtml(p.url)}" alt="" loading="lazy" />
+            <span class="cap">
+              <span>${escapeHtml(formatEventTime(p.captured_ts))}</span>
+              <span class="muted">${escapeHtml(tags || "untagged")}</span>
+            </span>
+          </button>`;
+        })
+        .join("")
+    : `<p class="muted">No photos in this window.</p>`;
+
+  eventsRoot.querySelectorAll("[data-kind='event']").forEach((btn) => {
+    btn.addEventListener("click", () => appendReportSnippet("event", btn.dataset.id));
+  });
+  photosRoot.querySelectorAll("[data-kind='photo']").forEach((btn) => {
+    btn.addEventListener("click", () => appendReportSnippet("photo", btn.dataset.id));
+  });
+}
+
+function appendReportSnippet(kind, id) {
+  const body = document.getElementById("report-body");
+  let key = String(id);
+  let snippet = "";
+  if (kind === "event") {
+    snippet = (reportPool.snippets.events || {})[key] || "";
+  } else {
+    key = `photo:${id}`;
+    snippet = (reportPool.snippets.photos || {})[String(id)] || "";
+  }
+  if (!snippet) return;
+  if (reportUsed.has(key)) return;
+  const current = body.value || "";
+  const sep = current && !current.endsWith("\n\n") ? (current.endsWith("\n") ? "\n" : "\n\n") : "";
+  body.value = current + sep + snippet;
+  reportUsed.add(key);
+  renderReportPool();
+  body.focus();
+  body.scrollTop = body.scrollHeight;
+}
+
+async function saveCurrentReport() {
+  const status = document.getElementById("report-meta-status");
+  const id = document.getElementById("report-id").value;
+  const title = document.getElementById("report-title").value.trim();
+  const start_ts = fromDatetimeLocalValue(document.getElementById("report-start").value);
+  const end_ts = fromDatetimeLocalValue(document.getElementById("report-end").value);
+  const body = document.getElementById("report-body").value;
+  if (!title) {
+    if (status) status.textContent = "Title required";
+    return;
+  }
+  if (start_ts == null || end_ts == null) {
+    if (status) status.textContent = "Timeline required";
+    return;
+  }
+  const payload = {
+    title,
+    start_ts,
+    end_ts,
+    body,
+    meta: { used_ids: Array.from(reportUsed) },
+  };
+  if (status) status.textContent = "Saving…";
+  try {
+    const res = await fetch(id ? `/api/reports/${encodeURIComponent(id)}` : "/api/reports", {
+      method: id ? "PATCH" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    const report = data.report;
+    document.getElementById("report-id").value = report.id;
+    document.getElementById("report-body").value = report.body || body;
+    setReportExportLinks(report.id);
+    if (status) status.textContent = "Saved";
+    refreshReportList();
+  } catch (err) {
+    if (status) status.textContent = err.message;
+  }
+}
+
+async function loadReportsTab() {
+  bindReportsUi();
+  if (!document.getElementById("report-start").value) {
+    resetReportEditor();
+  }
+  await refreshReportList();
+}
+
+/* -------- events -------- */
+
+let eventsBound = false;
+
+function formatEventTime(ts) {
+  if (ts == null || !Number.isFinite(Number(ts))) return "—";
+  const d = new Date(Number(ts) * 1000);
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function bindEventsUi() {
+  if (eventsBound) return;
+  eventsBound = true;
+  const win = document.getElementById("events-window");
+  if (win) win.addEventListener("change", () => loadEventsTab());
+  const refresh = document.getElementById("events-refresh");
+  if (refresh) refresh.addEventListener("click", () => loadEventsTab());
+}
+
+async function loadEventsTab() {
+  bindEventsUi();
+  const root = document.getElementById("events-list");
+  const meta = document.getElementById("events-meta");
+  if (!root) return;
+  const windowSel = document.getElementById("events-window");
+  const since = windowSel ? windowSel.value : "86400";
+  const params = new URLSearchParams({ limit: "250" });
+  if (since) params.set("since_s", since);
+  try {
+    const res = await fetch(`/api/events?${params}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const events = data.events || [];
+    if (meta) meta.textContent = `${events.length} event(s)`;
+    if (!events.length) {
+      root.innerHTML = `<p class="muted" style="padding:0.85rem">No events in this window yet.</p>`;
+      return;
+    }
+    root.innerHTML = events
+      .map((ev) => {
+        const kind = escapeHtml(ev.kind || "event");
+        const text = escapeHtml(ev.text || "");
+        return `<div class="events-row" role="row" data-id="${escapeHtml(ev.id || "")}">
+          <span class="events-time" role="cell">${escapeHtml(formatEventTime(ev.ts))}</span>
+          <span class="events-kind" role="cell">${kind}</span>
+          <span class="events-text" role="cell">${text}</span>
+        </div>`;
+      })
+      .join("");
+  } catch (err) {
+    if (meta) meta.textContent = "";
+    root.innerHTML = `<p class="bad" style="padding:0.85rem">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+/* -------- photos -------- */
+
+let photoFilterTag = "";
+let selectedPhotoId = null;
+let photosBound = false;
+
+function formatPhotoTags(tags) {
+  return (tags || [])
+    .map((t) => (typeof t === "string" ? t : t.tag))
+    .filter(Boolean)
+    .join(", ");
+}
+
+function bindPhotosUi() {
+  if (photosBound) return;
+  photosBound = true;
+  const form = document.getElementById("photo-upload-form");
+  if (form) {
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const status = document.getElementById("photo-upload-status");
+      const fileInput = document.getElementById("photo-file");
+      if (!fileInput.files || !fileInput.files[0]) {
+        if (status) status.textContent = "Choose a photo";
+        return;
+      }
+      const body = new FormData();
+      body.append("file", fileInput.files[0]);
+      body.append("tags", document.getElementById("photo-tags").value.trim());
+      body.append("note", document.getElementById("photo-note").value.trim());
+      body.append("source", "upload");
+      if (status) status.textContent = "Uploading…";
+      try {
+        const res = await fetch("/api/photos", { method: "POST", body });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (status) status.textContent = `Saved #${data.photo.id}`;
+        form.reset();
+        selectedPhotoId = data.photo.id;
+        await loadPhotosTab({ keepSelection: true });
+      } catch (err) {
+        if (status) status.textContent = err.message;
+      }
+    });
+  }
+  ["photo-day-filter", "photo-source-filter"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", () => loadPhotosTab());
+  });
+  const search = document.getElementById("photo-search");
+  if (search) {
+    let timer = null;
+    search.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => loadPhotosTab(), 250);
+    });
+  }
+  const refresh = document.getElementById("photo-refresh");
+  if (refresh) refresh.addEventListener("click", () => loadPhotosTab());
+  const save = document.getElementById("photo-detail-save");
+  if (save) {
+    save.addEventListener("click", async () => {
+      if (!selectedPhotoId) return;
+      const status = document.getElementById("photo-detail-status");
+      if (status) status.textContent = "Saving…";
+      try {
+        const res = await fetch(`/api/photos/${selectedPhotoId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            note: document.getElementById("photo-detail-note").value,
+            tags: document.getElementById("photo-detail-tags").value,
+            replace_tags: true,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (status) status.textContent = "Saved";
+        await loadPhotosTab({ keepSelection: true });
+      } catch (err) {
+        if (status) status.textContent = err.message;
+      }
+    });
+  }
+  const del = document.getElementById("photo-detail-delete");
+  if (del) {
+    del.addEventListener("click", async () => {
+      if (!selectedPhotoId) return;
+      if (!confirm("Delete this photo from the archive?")) return;
+      const status = document.getElementById("photo-detail-status");
+      try {
+        const res = await fetch(`/api/photos/${selectedPhotoId}`, { method: "DELETE" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        selectedPhotoId = null;
+        document.getElementById("photo-detail").hidden = true;
+        if (status) status.textContent = "";
+        await loadPhotosTab();
+      } catch (err) {
+        if (status) status.textContent = err.message;
+      }
+    });
+  }
+}
+
+async function loadPhotosTab({ keepSelection = false } = {}) {
+  bindPhotosUi();
+  const day = document.getElementById("photo-day-filter").value;
+  const source = document.getElementById("photo-source-filter").value;
+  const q = document.getElementById("photo-search").value.trim();
+  const params = new URLSearchParams({ limit: "120" });
+  if (day) params.set("day", day);
+  if (source) params.set("source", source);
+  if (q) params.set("q", q);
+  if (photoFilterTag) params.set("tag", photoFilterTag);
+  try {
+    const [listData, daysData, tagsData] = await Promise.all([
+      fetch(`/api/photos?${params}`).then((r) => r.json()),
+      fetch("/api/photos/days").then((r) => r.json()),
+      fetch("/api/photos/tags").then((r) => r.json()),
+    ]);
+    const daySelect = document.getElementById("photo-day-filter");
+    const currentDay = daySelect.value;
+    daySelect.innerHTML =
+      `<option value="">All days</option>` +
+      (daysData.days || [])
+        .map(
+          (d) =>
+            `<option value="${escapeHtml(d.day)}">${escapeHtml(d.day)} (${d.count})</option>`
+        )
+        .join("");
+    if ([...daySelect.options].some((o) => o.value === currentDay)) daySelect.value = currentDay;
+
+    const tagRoot = document.getElementById("photo-tag-index");
+    const tags = tagsData.tags || [];
+    tagRoot.innerHTML = tags.length
+      ? tags
+          .map((t) => {
+            const active = photoFilterTag && photoFilterTag.toLowerCase() === String(t.tag).toLowerCase();
+            return `<button type="button" class="photo-tag-chip${active ? " active" : ""}" data-tag="${escapeHtml(
+              t.tag
+            )}">${escapeHtml(t.tag)} <span class="muted">${t.count}</span></button>`;
+          })
+          .join("")
+      : `<p class="muted">No tags yet.</p>`;
+    tagRoot.querySelectorAll("[data-tag]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        photoFilterTag =
+          photoFilterTag && photoFilterTag.toLowerCase() === btn.dataset.tag.toLowerCase()
+            ? ""
+            : btn.dataset.tag;
+        loadPhotosTab({ keepSelection: true });
+      });
+    });
+
+    const photosList = listData.photos || [];
+    const grid = document.getElementById("photo-grid");
+    grid.innerHTML = photosList.length
+      ? photosList
+          .map((p) => {
+            const when = new Date(p.captured_ts * 1000).toLocaleString();
+            const tagText = formatPhotoTags(p.tags);
+            return `<button type="button" class="photo-tile${
+              selectedPhotoId === p.id ? " active" : ""
+            }" data-id="${p.id}">
+              <img src="${escapeHtml(p.url)}" alt="" loading="lazy" />
+              <span class="cap">
+                <span>${escapeHtml(when)}</span>
+                <span class="muted tiny">${escapeHtml(p.source)}${p.camera_id ? ` · ${escapeHtml(p.camera_id)}` : ""}</span>
+                <span class="muted tiny">${escapeHtml(tagText || "untagged")}</span>
+              </span>
+            </button>`;
+          })
+          .join("")
+      : `<p class="muted">No photos match these filters.</p>`;
+    grid.querySelectorAll(".photo-tile").forEach((btn) => {
+      btn.addEventListener("click", () => selectPhoto(Number(btn.dataset.id), photosList));
+    });
+    document.getElementById("photo-meta").textContent = `${listData.total || 0} photo(s)`;
+    if (keepSelection && selectedPhotoId) {
+      const match = photosList.find((p) => p.id === selectedPhotoId);
+      if (match) selectPhoto(selectedPhotoId, photosList);
+      else {
+        selectedPhotoId = null;
+        document.getElementById("photo-detail").hidden = true;
+      }
+    } else if (selectedPhotoId) {
+      const match = photosList.find((p) => p.id === selectedPhotoId);
+      if (match) selectPhoto(selectedPhotoId, photosList);
+    }
+  } catch (err) {
+    document.getElementById("photo-grid").innerHTML = `<p class="bad">${escapeHtml(
+      err.message
+    )}</p>`;
+  }
+}
+
+function selectPhoto(id, list) {
+  selectedPhotoId = id;
+  const photo = (list || []).find((p) => p.id === id);
+  const detail = document.getElementById("photo-detail");
+  if (!photo) {
+    detail.hidden = true;
+    return;
+  }
+  detail.hidden = false;
+  document.getElementById("photo-detail-img").src = `${photo.url}?_=${Date.now()}`;
+  document.getElementById("photo-detail-when").textContent = new Date(
+    photo.captured_ts * 1000
+  ).toLocaleString();
+  document.getElementById("photo-detail-source").textContent = photo.camera_id
+    ? `${photo.source} · ${photo.camera_id}`
+    : photo.source;
+  document.getElementById("photo-detail-path").textContent = photo.rel_path || "—";
+  document.getElementById("photo-detail-tags").value = formatPhotoTags(photo.tags);
+  document.getElementById("photo-detail-note").value = photo.note || "";
+  document.getElementById("photo-detail-status").textContent = "";
+  document.querySelectorAll(".photo-tile").forEach((el) => {
+    el.classList.toggle("active", Number(el.dataset.id) === id);
+  });
+  if (typeof detail.scrollIntoView === "function") {
+    detail.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+}
+
 /* -------- cameras -------- */
 
 async function loadCameras() {
   const root = document.getElementById("cameras");
+  const hubRoot = document.getElementById("hub-cameras");
   try {
     const res = await fetch("/api/cameras");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const cams = data.cameras || [];
     if (!cams.length) {
-      root.innerHTML = `<p class="muted">No cameras configured.</p>`;
+      if (root) root.innerHTML = `<p class="muted">No cameras configured.</p>`;
+      if (hubRoot) hubRoot.innerHTML = `<p class="muted">No cameras configured.</p>`;
       return;
     }
-    root.innerHTML = cams.map(renderCamera).join("");
-    cams.forEach((c) => wireCamera(c));
+    if (root) {
+      root.innerHTML = cams.map(renderCamera).join("");
+      cams.forEach((c) => wireCamera(c));
+    }
+    if (hubRoot) hubRoot.innerHTML = cams.map(renderHubCamera).join("");
   } catch (err) {
-    root.innerHTML = `<p class="bad">Failed to load cameras: ${escapeHtml(err.message)}</p>`;
+    const message = `<p class="bad">Failed to load cameras: ${escapeHtml(err.message)}</p>`;
+    if (root) root.innerHTML = message;
+    if (hubRoot) hubRoot.innerHTML = message;
   }
+}
+
+function renderHubCamera(c) {
+  const id = c.config.id;
+  const device = c.opened_device || c.config.device || "—";
+  return `
+  <article class="cam-card hub-cam-card" data-hub-id="${escapeHtml(id)}">
+    <h3>${escapeHtml(c.name || id)}
+      <span class="muted"> · ${c.running ? '<span class="ok">live</span>' : '<span class="bad">stopped</span>'}</span>
+    </h3>
+    <img class="preview" src="/api/cameras/${id}/stream" alt="Live ${escapeHtml(id)}" />
+    <div class="row"><span class="muted">Camera</span><span>${escapeHtml(id)}</span></div>
+    <div class="row"><span class="muted">Device</span><span>${escapeHtml(device)}</span></div>
+    <div class="row"><span class="muted">Frames</span><span>${c.frames_captured ?? 0}</span></div>
+    <div class="row"><span class="muted">Status</span><span>${escapeHtml(c.last_error || (c.running ? "capturing" : "idle"))}</span></div>
+  </article>`;
+}
+
+function renderHub(status) {
+  const root = document.getElementById("hub-cards");
+  if (!root || !status) return;
+  const main = status.main || {};
+  const cams = status.cameras || [];
+  const live = cams.filter((c) => c.running).length;
+  root.innerHTML = [
+    card("Host", [
+      ["Hostname", escapeHtml(main.hostname || "—")],
+      ["Address", escapeHtml(main.advertise_host || "—")],
+      ["API", escapeHtml(main.api || "—")],
+      ["Uptime", main.uptime_s != null ? `${Math.round(main.uptime_s)}s` : "—"],
+      ["Region", escapeHtml(main.region || "—")],
+      ["Disk", fmtBytesGb(main.disk)],
+    ]),
+    card("Cameras", [
+      ["Configured", String(cams.length)],
+      ["Live", String(live)],
+      ["Feeds", cams.map((c) => escapeHtml(c.name || c.id)).join(", ") || "—"],
+    ]),
+  ].join("");
 }
 
 function renderCamera(c) {
   const id = c.config.id;
   const buf = c.buffer || {};
   const illumOn = c.illuminator && c.illuminator.on;
+  const device = c.opened_device || c.config.device || "—";
   return `
   <article class="cam-card" data-id="${id}">
     <h3>${escapeHtml(c.name || id)}
       <span class="muted"> · ${c.running ? '<span class="ok">live</span>' : '<span class="bad">stopped</span>'}</span>
     </h3>
     <img class="preview" src="/api/cameras/${id}/stream" alt="Live ${escapeHtml(id)}" />
+    <div class="row"><span class="muted">Camera</span><span>${escapeHtml(id)}</span></div>
+    <div class="row"><span class="muted">Device</span><span data-device>${escapeHtml(device)}</span></div>
+    <div class="row"><span class="muted">Status</span><span data-error>${escapeHtml(c.last_error || (c.running ? "capturing" : "idle"))}</span></div>
     <div class="controls">
       <label class="ctrl">Buffer (s)
         <input type="range" min="30" max="3600" step="30" data-field="buffer_seconds" value="${c.config.buffer_seconds}" />
@@ -527,9 +1191,11 @@ function renderCamera(c) {
       <div class="row"><span class="muted">Ring span</span><span data-span>${buf.span_s ?? "—"}s</span></div>
       <div class="btn-row">
         <button type="button" data-action="apply">Apply buffer settings</button>
+        <button type="button" data-action="archive">Archive snapshot</button>
         <button type="button" data-action="illum" class="${illumOn ? "active" : ""}">${illumOn ? "IR on" : "IR off"}</button>
         <button type="button" data-action="refresh">Refresh stats</button>
       </div>
+      <p class="muted tiny" data-archive-status></p>
       <div class="scrub">
         <label class="ctrl">Explore buffer
           <input type="range" min="0" max="1000" value="1000" data-scrub disabled />
@@ -588,6 +1254,28 @@ function wireCamera(c) {
 
   cardEl.querySelector('[data-action="refresh"]').addEventListener("click", () => {
     refreshCameraCard(id);
+  });
+
+  cardEl.querySelector('[data-action="archive"]').addEventListener("click", async () => {
+    const statusEl = cardEl.querySelector("[data-archive-status]");
+    if (statusEl) statusEl.textContent = "Archiving…";
+    try {
+      const res = await fetch(`/api/cameras/${id}/archive-snapshot`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const tags = ((data.photo && data.photo.tags) || []).map((t) => t.tag).join(", ");
+      if (statusEl) {
+        statusEl.textContent = tags
+          ? `Saved #${data.photo.id} · ${tags}`
+          : `Saved #${data.photo.id} to Photos`;
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = err.message;
+    }
   });
 
   setupScrub(id, cardEl);
@@ -747,26 +1435,38 @@ function renderEdgeEvents(events) {
 
 /* -------- jetson / tk1 / status -------- */
 
-function renderLoRaE5(status) {
-  const root = document.getElementById("lora-e5");
-  if (!root) return;
+function renderLora(status) {
+  const cardsRoot = document.getElementById("lora-cards");
+  const radioRoot = document.getElementById("lora-radio");
+  if (!cardsRoot) return;
   const jetson = jetsonBody(status);
   const e5 = jetson.lora_e5;
   const sx = jetson.sx1302;
-  const nodes = (status.telemetry && status.telemetry.nodes) || [];
-  const gatewayRx = status.telemetry && status.telemetry.gateway_rx;
+  const tel = (status && status.telemetry) || {};
+  const nodes = tel.nodes || [];
+  const gatewayRx = tel.gateway_rx;
   const cards = [];
   if (e5 || nodes.some((n) => (n.tags || {}).transport === "usb-uart")) {
     const usb = nodes.find((n) => (n.tags || {}).transport === "usb-uart");
     const sample = (e5 && e5.last_sample && e5.last_sample.sensors) || {};
-    const tempMetric = usb && usb.metrics && usb.metrics["node.temperature_c"];
-    const vddMetric = usb && usb.metrics && usb.metrics["node.vdd_v"];
+    const tempMetric = (usb && usb.metrics && usb.metrics["node.temperature_c"]) || tel.lora_e5_temperature_c;
+    const vddMetric = (usb && usb.metrics && usb.metrics["node.vdd_v"]) || tel.lora_e5_vdd_v;
+    const gas = sample.mq2_mv != null;
     cards.push(
       card("USB LoRa-E5", [
         ["Node", (e5 && e5.node_id) || (usb && usb.node_id) || "e5-usb0"],
         ["Port", (e5 && e5.port) || "/dev/ttyUSB0"],
+        ["Profile", escapeHtml((e5 && e5.profile) || (usb && usb.tags && usb.tags.profile) || "—")],
         ["Temperature", formatTemp(tempMetric, sample.temperature_c)],
         ["Module VDD", formatVdd(vddMetric, sample.vdd_v)],
+        [
+          "ADS1115",
+          e5 && e5.gas_available
+            ? '<span class="ok">ok</span>'
+            : gas
+              ? '<span class="ok">sample</span>'
+              : '<span class="muted">not detected</span>',
+        ],
         [
           "State",
           e5 && e5.last_error
@@ -777,13 +1477,43 @@ function renderLoRaE5(status) {
         ],
       ])
     );
+  } else {
+    cards.push(
+      card("USB LoRa-E5", [
+        ["State", '<span class="muted">no USB node reporting</span>'],
+        ["Metric", "lora_e5.temperature_c"],
+      ])
+    );
   }
-  nodes
-    .filter((n) => (n.tags || {}).transport === "lorawan")
-    .forEach((n) => {
-      cards.push(
-        card(`LoRa ${n.node_id}`, [
-          ["DevEUI", (n.tags && n.tags.dev_eui) || "—"],
+  cards.push(
+    card("Waveshare SX1302", [
+      [
+        "Concentrator",
+        sx && sx.ok
+          ? `<span class="ok">${escapeHtml(sx.chip_version || "up")}</span>`
+          : `<span class="bad">${escapeHtml((sx && sx.note) || "not probed")}</span>`,
+      ],
+      [
+        "Last RX",
+        gatewayRx
+          ? new Date(gatewayRx.ts * 1000).toLocaleString()
+          : '<span class="muted">none yet</span>',
+      ],
+      [
+        "RSSI",
+        tel.gateway_rssi ? `${tel.gateway_rssi.value.toFixed(0)} dBm` : "—",
+      ],
+      ["GPS", formatLocation(tel.location)],
+    ])
+  );
+  cardsRoot.innerHTML = cards.join("");
+
+  if (radioRoot) {
+    const radioCards = nodes
+      .filter((n) => (n.tags || {}).transport === "lorawan")
+      .map((n) =>
+        card(`Node ${escapeHtml(n.node_id)}`, [
+          ["DevEUI", escapeHtml((n.tags && n.tags.dev_eui) || "—")],
           ["Temperature", formatTemp(n.metrics["node.temperature_c"], null)],
           ["Module VDD", formatVdd(n.metrics["node.vdd_v"], null)],
           [
@@ -794,228 +1524,426 @@ function renderLoRaE5(status) {
           ],
         ])
       );
-    });
-  cards.push(
-    card("Waveshare gateway", [
-      [
-        "Concentrator",
-        sx && sx.ok
-          ? `<span class="ok">${escapeHtml(sx.chip_version || "up")}</span>`
-          : `<span class="bad">${escapeHtml((sx && sx.note) || "not probed")}</span>`,
-      ],
-      [
-        "Last uplink",
-        gatewayRx
-          ? new Date(gatewayRx.ts * 1000).toLocaleString()
-          : '<span class="muted">none yet</span>',
-      ],
-      [
-        "RSSI",
-        status.telemetry && status.telemetry.gateway_rssi
-          ? `${status.telemetry.gateway_rssi.value.toFixed(0)} dBm`
-          : "—",
-      ],
-      ["Location", formatLocation(status.telemetry && status.telemetry.location)],
-    ])
-  );
-  root.innerHTML = cards.join("");
+    if (!radioCards.length) {
+      radioCards.push(
+        card("LoRaWAN field nodes", [
+          ["Status", '<span class="muted">waiting for radio join / uplink</span>'],
+          ["Payload", "gas_ads1115_v1 / temp_v1"],
+          ["Path", "ChirpStack → hub ingest → node.* metrics"],
+        ])
+      );
+    }
+    radioRoot.innerHTML = radioCards.join("");
+  }
 }
 
-function renderJetson(status) {
-  const root = document.getElementById("jetson-cards");
+function loadLoraTab() {
+  if (cachedStatus) renderLora(cachedStatus);
+  fetchSeries("lora_e5.temperature_c", 86400)
+    .then((points) =>
+      drawSeries("lora-temp-chart", points, {
+        color: "#e6c07b",
+        empty: "No LoRa-E5 temperature samples yet",
+        labelLatest: (v) => `${v.toFixed(1)} °C`,
+      })
+    )
+    .catch((err) => drawSeries("lora-temp-chart", [], { empty: err.message }));
+  fetchSeries("lora_e5.vdd_v", 86400)
+    .then((points) =>
+      drawSeries("lora-vdd-chart", points, {
+        color: "#7aa2ce",
+        empty: "No LoRa-E5 VDD samples yet",
+        labelLatest: (v) => `${v.toFixed(2)} V`,
+      })
+    )
+    .catch((err) => drawSeries("lora-vdd-chart", [], { empty: err.message }));
+}
+
+function ensureStationUi(stations) {
+  const tabSlot = document.getElementById("station-tab-slot");
+  const panels = document.getElementById("station-panels");
+  if (!tabSlot || !panels) return;
+  const ids = stations.map((s) => s.id).join(",");
+  if (stationUiReady && tabSlot.dataset.ids === ids) return;
+  tabSlot.dataset.ids = ids;
+  tabSlot.innerHTML = stations
+    .map(
+      (s) =>
+        `<button type="button" class="tab" data-tab="${escapeHtml(s.id)}" role="tab" aria-selected="false">${escapeHtml(
+          s.label || s.id
+        )}</button>`
+    )
+    .join("");
+  panels.innerHTML = stations
+    .map((s) => {
+      const caps = new Set(s.capabilities || []);
+      const discover =
+        caps.has("discover")
+          ? `<div class="btn-row" style="margin-bottom:1rem">
+              <button type="button" class="station-discover" data-station="${escapeHtml(s.id)}">Search for device</button>
+              <span class="muted" data-discover-status="${escapeHtml(s.id)}"></span>
+            </div>`
+          : "";
+      const charts = [];
+      if (caps.has("voltage") || (s.metrics && s.metrics.voltage_in)) {
+        charts.push(`<div class="scrub"><canvas class="station-chart" id="${escapeHtml(
+          s.id
+        )}-voltage-chart" width="1100" height="200" aria-label="${escapeHtml(s.label)} voltage"></canvas></div>`);
+      }
+      if (caps.has("supply_current") || (s.metrics && s.metrics.supply_current_a)) {
+        charts.push(`<div class="scrub"><canvas class="station-chart" id="${escapeHtml(
+          s.id
+        )}-current-chart" width="1100" height="180" aria-label="${escapeHtml(s.label)} current"></canvas></div>`);
+      }
+      charts.push(`<div class="chart-caption">
+          <p class="muted">Board ambient vs CPU on ${escapeHtml(s.platform_label || s.platform || "device")}.</p>
+          <p class="chart-legend"><span class="swatch ambient"></span> Board <span class="swatch cpu"></span> CPU</p>
+        </div>
+        <div class="scrub"><canvas class="station-chart" id="${escapeHtml(
+          s.id
+        )}-tboard-chart" width="1100" height="180" aria-label="${escapeHtml(s.label)} temperature"></canvas></div>`);
+      return `<section id="tab-${escapeHtml(s.id)}" class="tab-panel" role="tabpanel" hidden>
+        <div class="panel-head">
+          <h2>${escapeHtml(s.label || s.id)}</h2>
+          <p class="muted">${escapeHtml(s.description || s.platform_label || "Field station")}</p>
+        </div>
+        ${discover}
+        <div id="${escapeHtml(s.id)}-cards" class="cards"><p class="loading">Loading…</p></div>
+        <div class="station-charts">${charts.join("")}</div>
+      </section>`;
+    })
+    .join("");
+  stationUiReady = true;
+  panels.querySelectorAll(".station-discover").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const statusEl = panels.querySelector(`[data-discover-status="${btn.dataset.station}"]`);
+      btn.disabled = true;
+      if (statusEl) statusEl.textContent = "Searching…";
+      try {
+        const res = await fetch("/api/jetson/discover", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (statusEl) statusEl.textContent = data.note || data.url || "done";
+        loadStatus();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+function renderStationPanel(stationId, status) {
+  const station = (status.stations || []).find((s) => s.id === stationId);
+  if (!station) return;
+  const root = document.getElementById(`${station.id}-cards`);
   if (!root) return;
-  const j = status.jetson || {};
-  const body = jetsonBody(status);
-  const volt = body.voltage || {};
-  const therm = body.thermal || {};
-  const motion = body.motion_camera || {};
-  const hub = body.hub || {};
+  const health = station.health || {};
+  const caps = new Set(station.capabilities || []);
   const thr =
     (status.telemetry && status.telemetry.alert_config && status.telemetry.alert_config.voltage_min_v) ||
     "4.60";
-  const latest = status.telemetry && status.telemetry.jetson_voltage_in;
-  const tboard = status.telemetry && status.telemetry.jetson_tboard_c;
-  const tcpu = status.telemetry && status.telemetry.jetson_tcpu_c;
-  root.innerHTML = [
+  const cards = [
     card("Reachability", [
-      ["URL", escapeHtml(j.url || "—")],
-      ["SSH", escapeHtml(j.ssh || "—")],
-      ["State", badge(!!j.ok)],
-      ["Discovery", escapeHtml((j.discovery && j.discovery.note) || "—")],
-      ["Hostname", escapeHtml(body.hostname || "—")],
-      ["Uptime", body.uptime_s != null ? `${Math.round(body.uptime_s)}s` : "—"],
-    ]),
-    card("Disk & hub link", [
-      ["Disk", fmtBytesGb(body.disk)],
-      ["Main URL", escapeHtml(body.main_url || "—")],
-      ["Hub note", escapeHtml(hub.note || "—")],
-      ["Gateway server", escapeHtml((body.gateway && body.gateway.server) || "—")],
-    ]),
-    card("Power", [
+      ["State", badge(!!station.ok)],
+      ["Platform", escapeHtml(station.platform_label || station.platform || "—")],
+      ["Role", escapeHtml(station.role || "—")],
+      ["Hostname", escapeHtml(health.hostname || "—")],
+      ["Uptime", health.uptime_s != null ? `${Math.round(health.uptime_s)}s` : "—"],
+      ["URL", escapeHtml(health.url || health.main_url || "—")],
+      ...(health.ssh ? [["SSH", escapeHtml(health.ssh)]] : []),
+      ...(health.discovery ? [["Discovery", escapeHtml(health.discovery.note || "—")]] : []),
+      ["Disk", fmtBytesGb(health.disk)],
       [
-        "POM_5V_IN",
-        latest ? `${latest.value.toFixed(3)} V` : volt.voltage_in_v != null ? `${volt.voltage_in_v} V` : "—",
-      ],
-      ["Threshold", `${Number(thr).toFixed(2)} V`],
-      [
-        "State",
-        latest
-          ? latest.value < Number(thr)
-            ? '<span class="bad">low</span>'
-            : '<span class="ok">ok</span>'
-          : "—",
-      ],
-      ["Upload", volt.upload_error ? `<span class="bad">${escapeHtml(volt.upload_error)}</span>` : '<span class="ok">ok</span>'],
-    ]),
-    card("Ambient temperature", [
-      [
-        "AO-therm",
-        tboard
-          ? `${tboard.value.toFixed(1)} °C`
-          : therm.tboard_c != null
-            ? `${Number(therm.tboard_c).toFixed(1)} °C`
-            : "waiting…",
-      ],
-      [
-        "CPU-therm",
-        tcpu
-          ? `${tcpu.value.toFixed(1)} °C`
-          : therm.tcpu_c != null
-            ? `${Number(therm.tcpu_c).toFixed(1)} °C`
-            : "—",
-      ],
-      ["Sensor", escapeHtml((therm.sensor || (tboard && tboard.tags && tboard.tags.sensor) || "AO-therm"))],
-      ["Role", "furthest from CPU / room proxy"],
-      [
-        "Seen",
-        tboard ? new Date(tboard.ts * 1000).toLocaleTimeString() : "—",
+        "Hub",
+        escapeHtml((health.hub && health.hub.note) || health.error || "—"),
       ],
     ]),
-    card("Motion camera", [
-      ["Running", motion.running ? '<span class="ok">yes</span>' : '<span class="bad">no</span>'],
-      ["Device", escapeHtml(motion.device_open || motion.device || "—")],
-      ["Frames", motion.frames_seen != null ? String(motion.frames_seen) : "—"],
-      ["Triggers", motion.triggers != null ? String(motion.triggers) : "—"],
-      ["Window", `${motion.pre_s ?? "—"}s / ${motion.post_s ?? "—"}s`],
-    ]),
-  ].join("");
-
-  fetchSeries("jetson.voltage_in")
-    .then((points) =>
-      drawSeries("voltage-chart", points, {
-        threshold: Number(thr),
-        color: "#c4a35a",
-        empty: "No voltage samples yet",
-      })
-    )
-    .catch(() => drawSeries("voltage-chart", []));
-  Promise.all([fetchSeries("jetson.tboard_c"), fetchSeries("jetson.tcpu_c")])
-    .then(([board, cpu]) =>
-      drawSeries("jetson-tboard-chart", board, {
-        empty: "No AO-therm samples yet",
-        series: [
-          { points: board, color: "#e6c07b" },
-          { points: cpu, color: "#7aa2ce" },
+  ];
+  const loc = station.location;
+  const latVal = loc && loc.latitude != null ? Number(loc.latitude).toFixed(6) : "";
+  const lonVal = loc && loc.longitude != null ? Number(loc.longitude).toFixed(6) : "";
+  cards.push(
+    card("GPS tag", [
+      ["Map", station.map_visible ? '<span class="ok">on map</span>' : '<span class="muted">no fix yet</span>'],
+      ["Coordinates", formatLocation(loc)],
+      ["Source", escapeHtml((loc && (loc.source || loc.fix_source)) || station.location_mode || "—")],
+      ["Mode", escapeHtml(station.location_mode || "fixed")],
+      [
+        "Tag",
+        `<div class="station-gps-form" data-station="${escapeHtml(station.id)}">
+          <label>Lat <input type="number" step="any" class="station-gps-lat" value="${escapeHtml(latVal)}" /></label>
+          <label>Lon <input type="number" step="any" class="station-gps-lon" value="${escapeHtml(lonVal)}" /></label>
+          <div class="btn-row">
+            <button type="button" class="station-gps-save">Save GPS</button>
+            <button type="button" class="ghost station-gps-from-gateway">Use gateway GPS</button>
+          </div>
+          <span class="muted tiny station-gps-status"></span>
+        </div>`,
+      ],
+    ])
+  );
+  const metricsPreview = station.metrics || {};
+  const latestPreview = station.latest || {};
+  if (caps.has("voltage") || metricsPreview.voltage_in) {
+    const latest = latestPreview.voltage_in;
+    const volt = health.voltage || {};
+    cards.push(
+      card("Power", [
+        [
+          "Input",
+          latest
+            ? `${latest.value.toFixed(3)} V`
+            : volt.voltage_in_v != null
+              ? `${volt.voltage_in_v} V`
+              : "—",
         ],
-        labelLatest: (v, all) => {
-          const cpuLatest = all && all[1] ? all[1][all[1].length - 1] : null;
-          return `AO ${v.toFixed(1)} °C` + (cpuLatest != null ? ` · CPU ${cpuLatest.toFixed(1)} °C` : "");
-        },
-      })
-    )
-    .catch(() => drawSeries("jetson-tboard-chart", []));
-  renderLoRaE5(status);
+        ["Threshold", `${Number(thr).toFixed(2)} V`],
+        [
+          "State",
+          latest
+            ? latest.value < Number(thr)
+              ? '<span class="bad">low</span>'
+              : '<span class="ok">ok</span>'
+            : "—",
+        ],
+      ])
+    );
+  }
+  if (caps.has("supply_current") || metricsPreview.supply_current_a) {
+    const current = latestPreview.supply_current_a;
+    const voltage = latestPreview.supply_voltage_v;
+    const watts = latestPreview.supply_power_w;
+    const supply = health.supply || {};
+    cards.push(
+      card("Supply", [
+        ["Current", current ? `${(current.value * 1000).toFixed(0)} mA` : "waiting…"],
+        ["Voltage", voltage ? `${voltage.value.toFixed(2)} V` : "—"],
+        ["Power", watts ? `${watts.value.toFixed(2)} W` : "—"],
+        [
+          "Sensor",
+          supply.ok === false
+            ? `<span class="bad">${escapeHtml(supply.error || "missing")}</span>`
+            : supply.ok
+              ? '<span class="ok">ok</span>'
+              : "—",
+        ],
+      ])
+    );
+  }
+  const temps = stationLatestTemp(station);
+  const therm = health.thermal || {};
+  cards.push(
+    card("Temperature", [
+      ["Board", fmtAmbient(temps.board) !== "—" ? fmtAmbient(temps.board) : therm.tboard_c != null ? fmtAmbient(Number(therm.tboard_c)) : "waiting…"],
+      ["CPU", fmtAmbient(temps.cpu) !== "—" ? fmtAmbient(temps.cpu) : therm.tcpu_c != null ? fmtAmbient(Number(therm.tcpu_c)) : "—"],
+      ["Seen", temps.seen ? new Date(temps.seen * 1000).toLocaleTimeString() : "—"],
+    ])
+  );
+  const motion = health.motion_camera || {};
+  if (motion && (motion.device || motion.running != null)) {
+    cards.push(
+      card("Motion camera", [
+        ["Running", motion.running ? '<span class="ok">yes</span>' : '<span class="bad">no</span>'],
+        ["Device", escapeHtml(motion.device_open || motion.device || "—")],
+        ["Triggers", motion.triggers != null ? String(motion.triggers) : "—"],
+      ])
+    );
+  }
+  root.innerHTML = cards.join("");
+  bindStationGpsForm(root, station);
+
+  const metrics = station.metrics || {};
+  if (metrics.voltage_in) {
+    fetchSeries(metrics.voltage_in)
+      .then((points) =>
+        drawSeries(`${station.id}-voltage-chart`, points, {
+          threshold: Number(thr),
+          color: "#c4a35a",
+          empty: "No voltage samples yet",
+        })
+      )
+      .catch(() => drawSeries(`${station.id}-voltage-chart`, []));
+  }
+  if (metrics.supply_current_a) {
+    fetchSeries(metrics.supply_current_a)
+      .then((points) =>
+        drawSeries(`${station.id}-current-chart`, points, {
+          scale: (v) => v * 1000,
+          color: "#7dcea0",
+          empty: "No current samples yet",
+          labelLatest: (v) => `${v.toFixed(0)} mA`,
+        })
+      )
+      .catch(() => drawSeries(`${station.id}-current-chart`, []));
+  }
+  if (metrics.tboard_c) {
+    Promise.all([
+      fetchSeries(metrics.tboard_c),
+      metrics.tcpu_c ? fetchSeries(metrics.tcpu_c) : Promise.resolve([]),
+    ])
+      .then(([board, cpu]) =>
+        drawSeries(`${station.id}-tboard-chart`, board, {
+          empty: "No board-temp samples yet",
+          series: [
+            { points: board, color: "#e6c07b" },
+            { points: cpu, color: "#7aa2ce" },
+          ],
+          labelLatest: (v, all) => {
+            const cpuLatest = all && all[1] ? all[1][all[1].length - 1] : null;
+            return `Board ${v.toFixed(1)} °C` + (cpuLatest != null ? ` · CPU ${cpuLatest.toFixed(1)} °C` : "");
+          },
+        })
+      )
+      .catch(() => drawSeries(`${station.id}-tboard-chart`, []));
+  }
 }
 
-function renderTk1(status) {
-  const root = document.getElementById("tk1-cards");
-  if (!root) return;
-  const tk1 = tk1Body(status);
-  const telemetry = (status && status.telemetry) || {};
-  const current = telemetry.tk1_supply_current_a;
-  const voltage = telemetry.tk1_supply_voltage_v;
-  const watts = telemetry.tk1_supply_power_w;
-  const tboard = telemetry.tk1_tboard_c;
-  const tcpu = telemetry.tk1_tcpu_c;
-  const motion = tk1.motion_camera || {};
-  const hub = tk1.hub || {};
-  const supply = tk1.supply || {};
-  const therm = tk1.thermal || {};
-  root.innerHTML = [
-    card("Reachability", [
-      ["State", badge(!!tk1.ok)],
-      ["Hostname", escapeHtml(tk1.hostname || "—")],
-      ["Uptime", tk1.uptime_s != null ? `${Math.round(tk1.uptime_s)}s` : "—"],
-      ["Main URL", escapeHtml(tk1.main_url || "—")],
-      ["Hub note", escapeHtml(hub.note || tk1.error || "—")],
-      ["Disk", fmtBytesGb(tk1.disk)],
-    ]),
-    card("12 V input", [
-      ["Current", current ? `${(current.value * 1000).toFixed(0)} mA` : "waiting…"],
-      ["Voltage", voltage ? `${voltage.value.toFixed(2)} V` : "—"],
-      ["Power", watts ? `${watts.value.toFixed(2)} W` : "—"],
-      [
-        "INA3221",
-        supply.ok === false
-          ? `<span class="bad">${escapeHtml(supply.error || "missing")}</span>`
-          : supply.ok
-            ? '<span class="ok">ok</span>'
-            : "—",
-      ],
-    ]),
-    card("Ambient temperature", [
-      [
-        "Tboard_tegra",
-        tboard
-          ? `${tboard.value.toFixed(1)} °C`
-          : therm.tboard_c != null
-            ? `${Number(therm.tboard_c).toFixed(1)} °C`
-            : supply.tboard_c != null
-              ? `${Number(supply.tboard_c).toFixed(1)} °C`
-              : "waiting…",
-      ],
-      [
-        "CPU-therm",
-        tcpu
-          ? `${tcpu.value.toFixed(1)} °C`
-          : therm.tcpu_c != null
-            ? `${Number(therm.tcpu_c).toFixed(1)} °C`
-            : supply.tcpu_c != null
-              ? `${Number(supply.tcpu_c).toFixed(1)} °C`
-              : "—",
-      ],
-      ["Sensor", "NCT72 / Tboard_tegra"],
-      ["Role", "furthest from CPU / room proxy"],
-      ["Camera", motion.running ? '<span class="ok">running</span>' : '<span class="bad">stopped</span>'],
-      ["Triggers", motion.triggers != null ? String(motion.triggers) : "—"],
-    ]),
-  ].join("");
+function renderStations(status) {
+  const stations = status.stations || [];
+  cachedStations = stations;
+  ensureStationUi(stations);
+  const active = document.querySelector(".tab.active");
+  const activeId = active && active.dataset.tab;
+  if (activeId && String(activeId).startsWith("station")) {
+    renderStationPanel(activeId, status);
+  }
+  renderStationList(stations);
+}
 
-  fetchSeries("tk1.supply_current_a")
-    .then((points) =>
-      drawSeries("tk1-current-chart", points, {
-        scale: (v) => v * 1000,
-        color: "#7dcea0",
-        empty: "No TK1 current samples yet",
-        labelLatest: (v) => `${v.toFixed(0)} mA`,
-      })
-    )
-    .catch(() => drawSeries("tk1-current-chart", []));
-  Promise.all([fetchSeries("tk1.tboard_c"), fetchSeries("tk1.tcpu_c")])
-    .then(([board, cpu]) =>
-      drawSeries("tk1-tboard-chart", board, {
-        empty: "No Tboard_tegra samples yet",
-        series: [
-          { points: board, color: "#e6c07b" },
-          { points: cpu, color: "#7aa2ce" },
-        ],
-        labelLatest: (v, all) => {
-          const cpuLatest = all && all[1] ? all[1][all[1].length - 1] : null;
-          return `Board ${v.toFixed(1)} °C` + (cpuLatest != null ? ` · CPU ${cpuLatest.toFixed(1)} °C` : "");
-        },
-      })
-    )
-    .catch(() => drawSeries("tk1-tboard-chart", []));
+async function saveStationGps(stationId, payload) {
+  const res = await fetch(`/api/stations/${encodeURIComponent(stationId)}/location`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
+}
+
+function bindStationGpsForm(root, station) {
+  const form = root.querySelector(`.station-gps-form[data-station="${station.id}"]`);
+  if (!form) return;
+  const statusEl = form.querySelector(".station-gps-status");
+  const latInput = form.querySelector(".station-gps-lat");
+  const lonInput = form.querySelector(".station-gps-lon");
+  const saveBtn = form.querySelector(".station-gps-save");
+  if (saveBtn) {
+    saveBtn.addEventListener("click", async () => {
+      const latitude = Number(latInput.value);
+      const longitude = Number(lonInput.value);
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+        if (statusEl) statusEl.textContent = "Enter valid latitude / longitude";
+        return;
+      }
+      if (statusEl) statusEl.textContent = "Saving…";
+      try {
+        await saveStationGps(station.id, {
+          latitude,
+          longitude,
+          location_mode: "fixed",
+        });
+        if (statusEl) statusEl.textContent = "Saved";
+        loadStatus();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = err.message;
+      }
+    });
+  }
+  const fromGw = form.querySelector(".station-gps-from-gateway");
+  if (fromGw) {
+    fromGw.addEventListener("click", async () => {
+      if (statusEl) statusEl.textContent = "Saving…";
+      try {
+        const loc = cachedStatus && cachedStatus.telemetry && cachedStatus.telemetry.location;
+        if (!validLatLng(loc)) throw new Error("No gateway GPS fix yet");
+        latInput.value = Number(loc.latitude).toFixed(6);
+        lonInput.value = Number(loc.longitude).toFixed(6);
+        await saveStationGps(station.id, {
+          latitude: Number(loc.latitude),
+          longitude: Number(loc.longitude),
+          altitude_m: loc.altitude_m != null ? Number(loc.altitude_m) : undefined,
+          location_mode: station.role === "gateway" ? "gateway_gps" : "fixed",
+        });
+        if (statusEl) statusEl.textContent = "Tagged from gateway GPS";
+        loadStatus();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = err.message;
+      }
+    });
+  }
+}
+
+function renderStationList(stations) {
+  const list = document.getElementById("station-list");
+  if (!list) return;
+  const rows = stations || [];
+  list.innerHTML = rows.length
+    ? rows
+        .map((s) => {
+          const glyph = MARKER_ICON[s.marker_type] || MARKER_ICON.station;
+          const ll = formatLocation(s.location);
+          return `<button type="button" class="feature-item station-list-item" data-station="${escapeHtml(
+            s.id
+          )}">
+            <span><span class="marker-chip">${glyph}</span>${escapeHtml(s.label || s.id)}</span>
+            <span class="muted">${s.map_visible ? ll : "no GPS"}</span>
+          </button>`;
+        })
+        .join("")
+    : `<p class="muted">No stations configured.</p>`;
+  list.querySelectorAll(".station-list-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const station = (cachedStations || []).find((s) => s.id === btn.dataset.station);
+      if (!station) return;
+      const ll = validLatLng(station.location);
+      if (mapReady && ll) {
+        map.panTo(ll);
+        const marker = stationMarkers.get(station.id);
+        if (marker) marker.openPopup();
+      }
+    });
+  });
+}
+
+function renderStationMarkers(stations) {
+  if (!mapReady || !stationLayer) return;
+  stationLayer.clearLayers();
+  stationMarkers.clear();
+  (stations || []).forEach((station) => {
+    const ll = validLatLng(station.location);
+    if (!ll) return;
+    const marker = L.marker(ll, {
+      icon: featureDivIcon(station.marker_type || "station"),
+      draggable: station.location_mode !== "gateway_gps",
+      title: station.label || station.id,
+    });
+    const temps = stationLatestTemp(station);
+    marker.bindPopup(
+      `<strong>${escapeHtml(station.label || station.id)}</strong><br/>` +
+        `${escapeHtml(station.platform_label || station.platform || "")}<br/>` +
+        `${formatLocation(station.location)}` +
+        (temps.board != null ? `<br/>Board ${temps.board.toFixed(1)} °C` : "")
+    );
+    marker.on("dragend", async () => {
+      const next = marker.getLatLng();
+      try {
+        await saveStationGps(station.id, {
+          latitude: next.lat,
+          longitude: next.lng,
+          location_mode: "fixed",
+        });
+        loadStatus();
+      } catch (err) {
+        marker.setLatLng(ll);
+        console.warn("station GPS save failed", err);
+      }
+    });
+    marker.addTo(stationLayer);
+    stationMarkers.set(station.id, marker);
+  });
 }
 
 async function loadStatus() {
@@ -1024,27 +1952,39 @@ async function loadStatus() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     cachedStatus = data;
+    cachedStations = data.stations || [];
     const hubDisk = data.main && data.main.disk;
-    const tel = data.telemetry || {};
-    const jetAmb = metricValue(tel.jetson_tboard_c);
-    const tkAmb = metricValue(tel.tk1_tboard_c);
+    const stationBits = (data.stations || []).map((s) => {
+      const temps = stationLatestTemp(s);
+      return (
+        badge(!!s.ok) +
+        " " +
+        escapeHtml(s.label || s.id) +
+        (temps.board != null ? ` ${temps.board.toFixed(1)}°C` : "")
+      );
+    });
     document.getElementById("header-status").innerHTML = [
       `Hub ${escapeHtml(data.main.advertise_host || "")}`,
-      badge(!!data.jetson.ok) + " Jetson" + (jetAmb != null ? ` ${jetAmb.toFixed(1)}°C` : ""),
-      badge(!!(data.tk1 && data.tk1.ok)) + " TK1" + (tkAmb != null ? ` ${tkAmb.toFixed(1)}°C` : ""),
+      ...stationBits,
       hubDisk && hubDisk.ok ? `${hubDisk.free_gb} GB free` : "",
     ]
       .filter(Boolean)
       .join(" · ");
     renderAmbient(data);
-    renderJetson(data);
-    renderTk1(data);
+    renderStations(data);
+    renderHub(data);
+    renderLora(data);
+    const loraPanel = document.getElementById("tab-lora");
+    if (loraPanel && !loraPanel.hidden) loadLoraTab();
     renderEdgeEvents(data.edge_events || []);
     applySiteLocation(data.telemetry && data.telemetry.location);
-    if (mapReady && validLatLng(data.telemetry && data.telemetry.location)) {
-      const key = gatewayFocusKey(data.telemetry.location);
-      if (key && key !== lastGatewayFocusKey) {
-        focusMapOnGatewayGps(data.telemetry.location, [], { force: false });
+    if (mapReady) {
+      renderStationMarkers(data.stations || []);
+      if (validLatLng(data.telemetry && data.telemetry.location)) {
+        const key = gatewayFocusKey(data.telemetry.location);
+        if (key && key !== lastGatewayFocusKey) {
+          focusMapOnGatewayGps(data.telemetry.location, [], { force: false });
+        }
       }
     }
     renderAlerts(data.telemetry && data.telemetry.recent_alerts);
@@ -1138,6 +2078,7 @@ function ensureMap() {
     attribution: "&copy; OpenStreetMap",
   }).addTo(map);
   gpsLayer = L.layerGroup().addTo(map);
+  stationLayer = L.layerGroup().addTo(map);
   featureLayer = L.layerGroup().addTo(map);
   map.on("dragstart zoomstart", () => {
     mapUserMoved = true;
@@ -1158,7 +2099,8 @@ function ensureMap() {
 }
 
 function featureDivIcon(type) {
-  const glyph = MARKER_ICON[type] || MARKER_ICON.other;
+  const key = type === "pi" ? "station" : type; // legacy Raspberry Pi markers
+  const glyph = MARKER_ICON[key] || MARKER_ICON.other;
   return L.divIcon({
     className: "rmlab-marker",
     html: `<span class="marker-chip">${glyph}</span>`,
@@ -1200,6 +2142,8 @@ async function refreshMapData({ focus = false } = {}) {
       .addTo(gpsLayer);
   }
   applySiteLocation(latest);
+  renderStationMarkers(cachedStations || (cachedStatus && cachedStatus.stations) || []);
+  renderStationList(cachedStations || (cachedStatus && cachedStatus.stations) || []);
 
   featureLayer.clearLayers();
   featureMarkers.clear();
@@ -1424,7 +2368,7 @@ function bindConfig() {
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      status.textContent = "Applied on the Jetson";
+      status.textContent = "Applied on Station 1";
     } catch (err) {
       status.textContent = err.message;
     }
@@ -1446,33 +2390,15 @@ async function loadMotionConfig() {
   }
 }
 
-function bindJetsonDiscover() {
-  const btn = document.getElementById("jetson-discover");
-  btn.addEventListener("click", async () => {
-    const status = document.getElementById("jetson-discover-status");
-    btn.disabled = true;
-    status.textContent = "Searching…";
-    try {
-      const res = await fetch("/api/jetson/discover", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-      status.textContent = data.note || data.url || "done";
-      loadStatus();
-    } catch (err) {
-      status.textContent = err.message;
-    } finally {
-      btn.disabled = false;
-    }
-  });
-}
-
 /* -------- boot -------- */
 
 bindTabs();
 bindSeries();
 bindConfig();
 bindMapForm();
-bindJetsonDiscover();
+bindPhotosUi();
+bindEventsUi();
+bindReportsUi();
 loadSeriesTab();
 loadCameras();
 loadStatus();
@@ -1481,5 +2407,8 @@ setInterval(loadStatus, 5000);
 setInterval(() => {
   if (document.getElementById("tab-series").classList.contains("active")) {
     refreshSeriesChart();
+  }
+  if (document.getElementById("tab-events").classList.contains("active")) {
+    loadEventsTab();
   }
 }, 15000);

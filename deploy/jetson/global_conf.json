@@ -15,7 +15,7 @@
             "rssi_offset": 0,
             "spectral_scan": {
                 "enable": false,
-                "freq_start": 903900000,
+                "freq_start": 902300000,
                 "nb_chan": 8,
                 "nb_scan": 2000,
                 "pace_s": 10
@@ -27,7 +27,7 @@
         "radio_0": {
             "enable": true,
             "type": "SX1250",
-            "freq": 904300000,
+            "freq": 902700000,
             "rssi_offset": -215.4,
             "rssi_tcomp": {
                 "coeff_a": 0,
@@ -125,7 +125,7 @@
         "radio_1": {
             "enable": true,
             "type": "SX1250",
-            "freq": 905000000,
+            "freq": 903400000,
             "rssi_offset": -215.4,
             "rssi_tcomp": {
                 "coeff_a": 0,

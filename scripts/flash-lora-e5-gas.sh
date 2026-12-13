@@ -10,7 +10,7 @@ BIN="$FW_DIR/.pio/build/lora_e5_mini/firmware.bin"
 PATH="${HOME}/.platformio/penv/bin:${PATH}"
 
 need_stlink() {
-  if lsusb 2>/dev/null | grep -qiE 'ST(Link|.-Link)|0483:374[abe]|0483:375'; then
+  if lsusb 2>/dev/null | grep -qiE 'ST(Link|.-Link)|0483:374[0-9a-f]|0483:375[0-9a-f]'; then
     return 0
   fi
   return 1

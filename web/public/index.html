@@ -20,9 +20,13 @@
 
     <nav class="tabs" role="tablist" aria-label="Dashboard sections">
       <button type="button" class="tab active" data-tab="series" role="tab" aria-selected="true">Time series</button>
+      <button type="button" class="tab" data-tab="hub" role="tab" aria-selected="false">Hub</button>
       <button type="button" class="tab" data-tab="cameras" role="tab" aria-selected="false">Cameras</button>
-      <button type="button" class="tab" data-tab="jetson" role="tab" aria-selected="false">Jetson</button>
-      <button type="button" class="tab" data-tab="tk1" role="tab" aria-selected="false">TK1</button>
+      <button type="button" class="tab" data-tab="photos" role="tab" aria-selected="false">Photos</button>
+      <button type="button" class="tab" data-tab="events" role="tab" aria-selected="false">Events</button>
+      <button type="button" class="tab" data-tab="reports" role="tab" aria-selected="false">Reports</button>
+      <span id="station-tab-slot" class="station-tab-slot"></span>
+      <button type="button" class="tab" data-tab="lora" role="tab" aria-selected="false">LoRa gateway</button>
       <button type="button" class="tab" data-tab="map" role="tab" aria-selected="false">Map &amp; GPS</button>
       <button type="button" class="tab" data-tab="config" role="tab" aria-selected="false">Alerts &amp; config</button>
     </nav>
@@ -30,7 +34,7 @@
     <section id="tab-series" class="tab-panel active" role="tabpanel">
       <div class="panel-head">
         <h2>Time series</h2>
-        <p class="muted">All stored telemetry metrics from the hub, Jetson, TK1, and LoRa nodes.</p>
+        <p class="muted">All stored telemetry metrics from the hub, field stations, and LoRa nodes.</p>
       </div>
       <div id="ambient-cards" class="cards ambient-strip" aria-live="polite">
         <p class="loading">Loading ambient temperatures…</p>
@@ -82,68 +86,230 @@
       <div id="series-matrix-meta" class="muted" hidden></div>
     </section>
 
+    <section id="tab-hub" class="tab-panel" role="tabpanel" hidden>
+      <div class="panel-head">
+        <h2>Hub</h2>
+        <p class="muted">This host, its disk, and each attached Arducam.</p>
+      </div>
+      <div id="hub-cards" class="cards"><p class="loading">Loading hub…</p></div>
+      <div class="panel-head" style="margin-top:1.5rem">
+        <h2>Hub cameras</h2>
+        <p class="muted">Each camera is listed on its own here. Full controls stay on the Cameras tab.</p>
+      </div>
+      <div id="hub-cameras" class="camera-grid"><p class="loading">Loading cameras…</p></div>
+    </section>
+
     <section id="tab-cameras" class="tab-panel" role="tabpanel" hidden>
       <div class="panel-head">
         <h2>Cameras</h2>
-        <p class="muted">Live feeds and ring buffers on the hub.</p>
+        <p class="muted">Each hub camera has its own live feed, buffer, and controls.</p>
       </div>
       <div id="cameras" class="camera-grid"><p class="loading">Loading cameras…</p></div>
       <div class="panel-head" style="margin-top:2rem">
         <h2>Motion windows</h2>
-        <p class="muted">Recent clips uploaded from Jetson and TK1.</p>
+        <p class="muted">Recent clips uploaded from field stations. Detection stills also land in Photos.</p>
       </div>
       <div id="edge-events" class="cards"><p class="loading">Loading…</p></div>
     </section>
 
-    <section id="tab-jetson" class="tab-panel" role="tabpanel" hidden>
+    <section id="tab-photos" class="tab-panel" role="tabpanel" hidden>
       <div class="panel-head">
-        <h2>Jetson</h2>
-        <p class="muted">Gateway board health, power, radio, and discovery.</p>
+        <h2>Photo archive</h2>
+        <p class="muted">Uploads and camera snapshots, stored by UTC day and tagged for later reports.</p>
       </div>
-      <div class="btn-row" style="margin-bottom:1rem">
-        <button type="button" id="jetson-discover">Search for Jetson</button>
-        <span class="muted" id="jetson-discover-status"></span>
+      <div class="photo-layout">
+        <aside class="photo-side">
+          <h3>Upload</h3>
+          <form id="photo-upload-form" class="stack-form">
+            <label>Photo <input id="photo-file" type="file" accept="image/*" required /></label>
+            <label>Tags
+              <input id="photo-tags" type="text" maxlength="500" placeholder="spring, fence, deer" />
+            </label>
+            <label>Note
+              <textarea id="photo-note" rows="3" maxlength="4000" placeholder="What is this, and why keep it?"></textarea>
+            </label>
+            <div class="btn-row">
+              <button type="submit">Upload</button>
+              <span class="muted" id="photo-upload-status"></span>
+            </div>
+          </form>
+          <h3>Browse</h3>
+          <div class="stack-form">
+            <label>Day
+              <select id="photo-day-filter">
+                <option value="">All days</option>
+              </select>
+            </label>
+            <label>Source
+              <select id="photo-source-filter">
+                <option value="">All sources</option>
+                <option value="upload">Upload</option>
+                <option value="camera">Camera</option>
+              </select>
+            </label>
+            <label>Search
+              <input id="photo-search" type="search" placeholder="tag or note…" />
+            </label>
+            <div class="btn-row">
+              <button type="button" id="photo-refresh">Refresh</button>
+            </div>
+          </div>
+          <h3>Tag index</h3>
+          <div id="photo-tag-index" class="photo-tag-index"><p class="muted">No tags yet.</p></div>
+        </aside>
+        <div class="photo-main">
+          <article id="photo-detail" class="photo-detail" hidden>
+            <img id="photo-detail-img" alt="Selected archive photo" />
+            <div class="photo-detail-body">
+              <div class="row"><span class="muted">When</span><span id="photo-detail-when">—</span></div>
+              <div class="row"><span class="muted">Source</span><span id="photo-detail-source">—</span></div>
+              <div class="row"><span class="muted">Path</span><span id="photo-detail-path" class="tiny">—</span></div>
+              <label class="stack-label">Tags
+                <input id="photo-detail-tags" type="text" maxlength="500" />
+              </label>
+              <label class="stack-label">Note
+                <textarea id="photo-detail-note" rows="4" maxlength="4000"></textarea>
+              </label>
+              <div class="btn-row">
+                <button type="button" id="photo-detail-save">Save tags</button>
+                <button type="button" id="photo-detail-delete" class="danger">Delete</button>
+                <span class="muted" id="photo-detail-status"></span>
+              </div>
+            </div>
+          </article>
+          <p class="muted" id="photo-meta"></p>
+          <div id="photo-grid" class="photo-grid"><p class="loading">Loading photos…</p></div>
+        </div>
       </div>
-      <div id="jetson-cards" class="cards"><p class="loading">Loading…</p></div>
-      <div class="scrub" style="margin-top:1rem">
-        <canvas id="voltage-chart" width="1100" height="200" aria-label="Voltage chart"></canvas>
-      </div>
-      <div class="chart-caption">
-        <p class="muted">Ambient board temp (AO-therm) vs CPU — AO is furthest from the CPU / closest onboard proxy to room air.</p>
-        <p class="chart-legend"><span class="swatch ambient"></span> AO-therm <span class="swatch cpu"></span> CPU-therm</p>
-      </div>
-      <div class="scrub">
-        <canvas id="jetson-tboard-chart" width="1100" height="180" aria-label="Jetson board temperature chart"></canvas>
-      </div>
-      <div id="lora-e5" class="cards" style="margin-top:1.25rem"></div>
     </section>
 
-    <section id="tab-tk1" class="tab-panel" role="tabpanel" hidden>
+    <section id="tab-events" class="tab-panel" role="tabpanel" hidden>
       <div class="panel-head">
-        <h2>TK1</h2>
-        <p class="muted">Motion board health, supply current, and temperature.</p>
+        <h2>Events</h2>
+        <p class="muted">Rolling log of captured photos, motion/detection captures, and configured alerts.</p>
       </div>
-      <div id="tk1-cards" class="cards"><p class="loading">Loading…</p></div>
-      <div class="scrub" style="margin-top:1rem">
-        <canvas id="tk1-current-chart" width="1100" height="180" aria-label="TK1 current chart"></canvas>
+      <div class="toolbar">
+        <label>Window
+          <select id="events-window">
+            <option value="3600">1 hour</option>
+            <option value="21600">6 hours</option>
+            <option value="86400" selected>24 hours</option>
+            <option value="604800">7 days</option>
+            <option value="2592000">30 days</option>
+            <option value="">All recent</option>
+          </select>
+        </label>
+        <button type="button" id="events-refresh">Refresh</button>
+        <span class="muted" id="events-meta"></span>
       </div>
-      <div class="chart-caption">
-        <p class="muted">Ambient board temp (Tboard_tegra / NCT72) vs CPU — furthest from the CPU / closest onboard proxy to room air.</p>
-        <p class="chart-legend"><span class="swatch ambient"></span> Tboard_tegra <span class="swatch cpu"></span> CPU-therm</p>
+      <div class="events-table" role="table" aria-label="Event timeline">
+        <div class="events-head" role="row">
+          <span role="columnheader">Time</span>
+          <span role="columnheader">Type</span>
+          <span role="columnheader">Event</span>
+        </div>
+        <div id="events-list" class="events-list" role="rowgroup">
+          <p class="loading">Loading events…</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-reports" class="tab-panel" role="tabpanel" hidden>
+      <div class="panel-head">
+        <h2>Reports</h2>
+        <p class="muted">Build Markdown field reports from a timeline window of events and tagged images. Export to PDF or Word.</p>
+      </div>
+      <div class="report-layout">
+        <aside class="report-side">
+          <h3>Saved reports</h3>
+          <div class="stack-form">
+            <label>Search
+              <input id="report-search" type="search" placeholder="title or summary…" />
+            </label>
+            <div class="btn-row">
+              <button type="button" id="report-search-go">Search</button>
+              <button type="button" id="report-new" class="ghost">New</button>
+            </div>
+          </div>
+          <div id="report-list" class="report-list"><p class="muted">Loading…</p></div>
+          <h3>New / edit</h3>
+          <form id="report-meta-form" class="stack-form">
+            <input type="hidden" id="report-id" value="" />
+            <label>Title <input id="report-title" required maxlength="200" placeholder="Field visit — north spring" /></label>
+            <label>Timeline start <input id="report-start" type="datetime-local" required /></label>
+            <label>Timeline end <input id="report-end" type="datetime-local" required /></label>
+            <div class="btn-row">
+              <button type="button" id="report-load-pool">Load pool</button>
+              <button type="submit">Save report</button>
+            </div>
+            <p class="muted tiny" id="report-meta-status"></p>
+          </form>
+          <div class="btn-row" id="report-export-row" hidden>
+            <a id="report-export-md" class="ghost button-link" href="#">Markdown</a>
+            <a id="report-export-pdf" class="ghost button-link" href="#">PDF</a>
+            <a id="report-export-docx" class="ghost button-link" href="#">Word</a>
+            <button type="button" id="report-delete" class="danger">Delete</button>
+          </div>
+        </aside>
+        <div class="report-main">
+          <div class="report-pool">
+            <div class="report-pool-col">
+              <h3>Events in window</h3>
+              <div id="report-pool-events" class="report-pool-list"><p class="muted">Set a timeline and load the pool.</p></div>
+            </div>
+            <div class="report-pool-col">
+              <h3>Images in window</h3>
+              <div id="report-pool-photos" class="report-pool-photos"><p class="muted">Tagged photos from the same window appear here.</p></div>
+            </div>
+          </div>
+          <div class="report-editor-wrap">
+            <div class="panel-head">
+              <h3>Document (Markdown)</h3>
+              <p class="muted tiny">Click pool items to append them. Edit freely before saving or exporting.</p>
+            </div>
+            <textarea id="report-body" spellcheck="true" placeholder="# Report title&#10;&#10;Selected events and images will assemble here."></textarea>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div id="station-panels"></div>
+
+    <section id="tab-lora" class="tab-panel" role="tabpanel" hidden>
+      <div class="panel-head">
+        <h2>LoRa gateway</h2>
+        <p class="muted">USB bring-up for the LoRa-E5 edge node now; radio uplinks through the Waveshare SX1302 once the air link is joined.</p>
+      </div>
+      <div id="lora-cards" class="cards"><p class="loading">Loading…</p></div>
+      <div class="chart-caption" style="margin-top:1.25rem">
+        <p class="muted">LoRa-E5 die temperature (`lora_e5.temperature_c`) from USB AT+TEMP — same series as Time series / future LoRaWAN uplinks.</p>
       </div>
       <div class="scrub">
-        <canvas id="tk1-tboard-chart" width="1100" height="180" aria-label="TK1 board temperature chart"></canvas>
+        <canvas id="lora-temp-chart" width="1100" height="200" aria-label="LoRa-E5 temperature chart"></canvas>
       </div>
+      <div class="chart-caption">
+        <p class="muted">Module VDDA (`lora_e5.vdd_v`).</p>
+      </div>
+      <div class="scrub">
+        <canvas id="lora-vdd-chart" width="1100" height="160" aria-label="LoRa-E5 VDD chart"></canvas>
+      </div>
+      <div class="panel-head" style="margin-top:1.5rem">
+        <h2>Radio link</h2>
+        <p class="muted">Field-node LoRaWAN join and `gas_ads1115_v1` uplinks land here after the air path is configured.</p>
+      </div>
+      <div id="lora-radio" class="cards"></div>
     </section>
 
     <section id="tab-map" class="tab-panel" role="tabpanel" hidden>
       <div class="panel-head">
         <h2>Map &amp; GPS</h2>
-        <p class="muted">OpenStreetMap centers on the LoRa gateway GPS fix when one is available; field notes stay as markers on top.</p>
+        <p class="muted">Stations appear at their tagged GPS. The map centers on the LoRa gateway fix when available; field notes stay as markers on top.</p>
       </div>
       <div class="map-layout">
         <div id="map" class="map" aria-label="OpenStreetMap field view"></div>
         <aside class="map-side">
+          <h3>Stations</h3>
+          <div id="station-list" class="feature-list"><p class="muted">Loading…</p></div>
           <h3>Add / edit feature</h3>
           <form id="feature-form" class="stack-form">
             <input type="hidden" id="feature-id" value="" />
@@ -151,8 +317,10 @@
             <label>Type
               <select id="feature-type">
                 <option value="spring">Spring</option>
+                <option value="tree">Tree</option>
                 <option value="sensor">Sensor</option>
                 <option value="camera">Camera</option>
+                <option value="station">Station</option>
                 <option value="gateway">Gateway</option>
                 <option value="water">Water</option>
                 <option value="trail">Trail</option>
@@ -217,7 +385,7 @@
           <p class="muted tiny">Stored on the hub. Delivery hooks can be wired next; values persist in alert config.</p>
         </article>
         <article class="card">
-          <h3>Motion window (Jetson)</h3>
+          <h3>Motion window (Station 1)</h3>
           <label class="ctrl">Pre-roll (s)
             <input id="motion-pre" type="range" min="0" max="10" step="0.5" value="2" />
             <span class="val" id="motion-pre-val">2.0</span>

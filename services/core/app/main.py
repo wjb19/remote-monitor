@@ -24,6 +24,19 @@ sys.path.insert(0, str(ROOT / "services"))
 from camera.manager import CameraManager  # noqa: E402
 from core.jetson_discover import JetsonLocator, primary_lan_ipv4  # noqa: E402
 from core.mqtt_ingest import run_mqtt_ingest  # noqa: E402
+from core.event_feed import build_event_feed  # noqa: E402
+from core.photo_archive import (  # noqa: E402
+    PhotoArchive,
+    _parse_tag_list,
+    object_tags_from_meta,
+    should_archive_edge_frame,
+)
+from core.report_archive import (  # noqa: E402
+    ReportArchive,
+    snippet_for_event,
+    snippet_for_photo,
+)
+from core.stations import build_stations, default_stations_path, load_station_defs  # noqa: E402
 from core.telemetry_store import TelemetryStore  # noqa: E402
 from rmlab_shared.settings import MainSettings  # noqa: E402
 
@@ -35,11 +48,19 @@ settings.data_root.mkdir(parents=True, exist_ok=True)
 
 camera_manager = CameraManager(settings.data_root)
 telemetry = TelemetryStore(settings.data_root / "telemetry.sqlite3")
+photos = PhotoArchive(settings.data_root)
+reports = ReportArchive(
+    settings.data_root,
+    photo_resolver=lambda pid: (
+        photos.absolute_path(p) if (p := photos.get(pid)) else None
+    ),
+)
 locator = JetsonLocator(settings, settings.data_root)
 STARTED = time.time()
 WEB = ROOT / "web" / "public"
 EDGE_DIR = settings.data_root / "edge_events"
 EDGE_DIR.mkdir(parents=True, exist_ok=True)
+STATION_DEFS = load_station_defs(default_stations_path(ROOT))
 
 
 def advertise_host() -> str:
@@ -82,7 +103,32 @@ def store_edge_jpeg(data: bytes, meta: dict) -> tuple[int, str]:
     name = f"{stamp:.6f}{suffix}_{camera_id}.jpg"
     path = EDGE_DIR / name
     path.write_bytes(data)
-    return telemetry.add_edge_event(meta, str(path)), str(path)
+    eid = telemetry.add_edge_event(meta, str(path))
+    if should_archive_edge_frame(meta):
+        try:
+            object_tags = object_tags_from_meta(meta)
+            photos.ingest_bytes(
+                data,
+                source="camera",
+                captured_ts=stamp,
+                camera_id=camera_id,
+                original_name=name,
+                mime="image/jpeg",
+                note=None,
+                tags=object_tags,
+                meta={
+                    "edge_event_id": eid,
+                    "kind": meta.get("kind"),
+                    "window_id": meta.get("window_id"),
+                    "detector": meta.get("detector"),
+                    "objects": meta.get("objects") or [],
+                    "score": meta.get("score"),
+                },
+                ext=".jpg",
+            )
+        except Exception as exc:
+            log.warning("photo archive ingest failed: %s", exc)
+    return eid, str(path)
 
 
 @asynccontextmanager
@@ -159,6 +205,13 @@ class MapFeaturePatch(BaseModel):
     meta: dict | None = None
 
 
+class StationLocationPatch(BaseModel):
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    altitude_m: float | None = None
+    location_mode: str | None = Field(default=None, min_length=1, max_length=40)
+
+
 class MotionConfigPatch(BaseModel):
     pre_s: float | None = Field(default=None, ge=0, le=15)
     post_s: float | None = Field(default=None, ge=0.5, le=60)
@@ -166,6 +219,35 @@ class MotionConfigPatch(BaseModel):
     cooldown_s: float | None = Field(default=None, ge=1, le=600)
     fps: float | None = Field(default=None, ge=1, le=15)
     device: str | None = None
+
+
+class PhotoPatch(BaseModel):
+    note: str | None = None
+    tags: Any = None
+    add_tags: Any = None
+    remove_tags: Any = None
+    replace_tags: bool = False
+
+
+class CameraArchiveBody(BaseModel):
+    note: str | None = None
+    tags: Any = None
+
+
+class ReportCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    start_ts: float | None = None
+    end_ts: float | None = None
+    body: str | None = None
+    meta: dict | None = None
+
+
+class ReportPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    start_ts: float | None = None
+    end_ts: float | None = None
+    body: str | None = None
+    meta: dict | None = None
 
 
 def _evaluate_voltage_alerts(points: list[dict]) -> list[dict]:
@@ -225,6 +307,52 @@ async def status() -> dict:
     )
     cams = camera_manager.list()
     host = advertise_host()
+    jetson_payload = {
+        "url": locator.url,
+        "ssh": locator.ssh,
+        "discovery": locator.snapshot(),
+        **jetson_health,
+    }
+    tk1_payload = ((jetson_health.get("body") or {}) if isinstance(jetson_health, dict) else {}).get(
+        "tk1"
+    ) or {"ok": False, "error": "jetson offline"}
+    telemetry_blob = {
+        "jetson_voltage_in": telemetry.latest("jetson.voltage_in"),
+        "jetson_tboard_c": telemetry.latest("jetson.tboard_c"),
+        "jetson_tcpu_c": telemetry.latest("jetson.tcpu_c"),
+        "tk1_supply_current_a": telemetry.latest("tk1.supply_current_a"),
+        "tk1_supply_voltage_v": telemetry.latest("tk1.supply_voltage_v"),
+        "tk1_supply_power_w": telemetry.latest("tk1.supply_power_w"),
+        "tk1_tboard_c": telemetry.latest("tk1.tboard_c"),
+        "tk1_tcpu_c": telemetry.latest("tk1.tcpu_c"),
+        "lora_e5_temperature_c": telemetry.latest("lora_e5.temperature_c"),
+        "lora_e5_vdd_v": telemetry.latest("lora_e5.vdd_v"),
+        "nodes": telemetry.latest_per_node(
+            [
+                "node.temperature_c",
+                "node.vdd_v",
+                "node.humidity_pct",
+                "node.mq2_mv",
+                "node.mq8_mv",
+                "node.mq135_mv",
+                "node.mq5_mv",
+                "node.uplink",
+            ]
+        ),
+        "gateway_rx": telemetry.latest("gateway.rx"),
+        "gateway_rssi": telemetry.latest("gateway.rssi"),
+        "location": telemetry.latest_location(),
+        "alert_config": telemetry.get_alert_config(),
+        "recent_alerts": telemetry.list_alerts(limit=5),
+    }
+    stations = build_stations(
+        STATION_DEFS,
+        jetson=jetson_payload,
+        tk1=tk1_payload,
+        telemetry_latest=telemetry_blob,
+        gateway_fix=telemetry_blob.get("location"),
+        overrides=telemetry.get_station_overrides(),
+    )
     return {
         "main": {
             "ok": True,
@@ -235,16 +363,9 @@ async def status() -> dict:
             "region": settings.region,
             "disk": hub_disk(),
         },
-        "jetson": {
-            "url": locator.url,
-            "ssh": locator.ssh,
-            "discovery": locator.snapshot(),
-            **jetson_health,
-        },
-        "tk1": ((jetson_health.get("body") or {}) if isinstance(jetson_health, dict) else {}).get(
-            "tk1"
-        )
-        or {"ok": False, "error": "jetson offline"},
+        "stations": stations,
+        "jetson": jetson_payload,
+        "tk1": tk1_payload,
         "chirpstack": {
             "url": settings.chirpstack_url,
             **chirpstack,
@@ -264,35 +385,7 @@ async def status() -> dict:
             }
             for c in cams
         ],
-        "telemetry": {
-            "jetson_voltage_in": telemetry.latest("jetson.voltage_in"),
-            "jetson_tboard_c": telemetry.latest("jetson.tboard_c"),
-            "jetson_tcpu_c": telemetry.latest("jetson.tcpu_c"),
-            "tk1_supply_current_a": telemetry.latest("tk1.supply_current_a"),
-            "tk1_supply_voltage_v": telemetry.latest("tk1.supply_voltage_v"),
-            "tk1_supply_power_w": telemetry.latest("tk1.supply_power_w"),
-            "tk1_tboard_c": telemetry.latest("tk1.tboard_c"),
-            "tk1_tcpu_c": telemetry.latest("tk1.tcpu_c"),
-            "lora_e5_temperature_c": telemetry.latest("lora_e5.temperature_c"),
-            "lora_e5_vdd_v": telemetry.latest("lora_e5.vdd_v"),
-            "nodes": telemetry.latest_per_node(
-                [
-                    "node.temperature_c",
-                    "node.vdd_v",
-                    "node.humidity_pct",
-                    "node.mq2_mv",
-                    "node.mq8_mv",
-                    "node.mq135_mv",
-                    "node.mq5_mv",
-                    "node.uplink",
-                ]
-            ),
-            "gateway_rx": telemetry.latest("gateway.rx"),
-            "gateway_rssi": telemetry.latest("gateway.rssi"),
-            "location": telemetry.latest_location(),
-            "alert_config": telemetry.get_alert_config(),
-            "recent_alerts": telemetry.list_alerts(limit=5),
-        },
+        "telemetry": telemetry_blob,
         "edge_events": telemetry.list_edge_events(limit=40),
     }
 
@@ -334,10 +427,12 @@ async def api_map_features() -> dict:
     return {
         "features": telemetry.list_map_features(),
         "marker_types": [
+            "station",
             "gateway",
             "camera",
             "sensor",
             "spring",
+            "tree",
             "water",
             "trail",
             "interest",
@@ -346,6 +441,48 @@ async def api_map_features() -> dict:
             "other",
         ],
     }
+
+
+@app.get("/api/stations")
+async def api_stations() -> dict:
+    jetson_health = await _probe(f"{locator.url.rstrip('/')}/health")
+    jetson_payload = {
+        "url": locator.url,
+        "ssh": locator.ssh,
+        "discovery": locator.snapshot(),
+        **jetson_health,
+    }
+    tk1_payload = ((jetson_health.get("body") or {}) if isinstance(jetson_health, dict) else {}).get(
+        "tk1"
+    ) or {"ok": False, "error": "jetson offline"}
+    location = telemetry.latest_location()
+    stations = build_stations(
+        STATION_DEFS,
+        jetson=jetson_payload,
+        tk1=tk1_payload,
+        telemetry_latest={
+            "jetson_voltage_in": telemetry.latest("jetson.voltage_in"),
+            "jetson_tboard_c": telemetry.latest("jetson.tboard_c"),
+            "jetson_tcpu_c": telemetry.latest("jetson.tcpu_c"),
+            "tk1_supply_current_a": telemetry.latest("tk1.supply_current_a"),
+            "tk1_supply_voltage_v": telemetry.latest("tk1.supply_voltage_v"),
+            "tk1_supply_power_w": telemetry.latest("tk1.supply_power_w"),
+            "tk1_tboard_c": telemetry.latest("tk1.tboard_c"),
+            "tk1_tcpu_c": telemetry.latest("tk1.tcpu_c"),
+        },
+        gateway_fix=location,
+        overrides=telemetry.get_station_overrides(),
+    )
+    return {"stations": stations}
+
+
+@app.patch("/api/stations/{station_id}/location")
+async def api_station_location_patch(station_id: str, body: StationLocationPatch) -> dict:
+    known = {s["id"] for s in STATION_DEFS}
+    if station_id not in known:
+        raise HTTPException(404, "station not found")
+    override = telemetry.set_station_location(station_id, body.model_dump(exclude_none=True))
+    return {"ok": True, "station_id": station_id, "location": override}
 
 
 @app.post("/api/map/features")
@@ -383,6 +520,180 @@ async def api_alerts_config_patch(body: AlertConfigPatch) -> dict:
 @app.get("/api/alerts")
 async def api_alerts(limit: int = Query(default=50, ge=1, le=500)) -> dict:
     return {"alerts": telemetry.list_alerts(limit=limit)}
+
+
+@app.get("/api/events")
+async def api_events(
+    limit: int = Query(default=200, ge=1, le=1000),
+    since_s: float | None = Query(default=None, ge=60, le=86400 * 365),
+    start_ts: float | None = Query(default=None),
+    end_ts: float | None = Query(default=None),
+) -> dict:
+    """Newest-first circular buffer of alerts, photos, and camera captures."""
+    fetch_n = min(max(limit * 3, limit), 1000)
+    alerts = telemetry.list_alerts(limit=fetch_n)
+    photo_rows = photos.list_photos(
+        limit=fetch_n,
+        since_ts=start_ts,
+        until_ts=end_ts,
+    ).get("photos") or []
+    edge_rows = telemetry.list_edge_events(limit=fetch_n)
+    if since_s is not None and start_ts is None:
+        cutoff = time.time() - float(since_s)
+        alerts = [a for a in alerts if float(a.get("ts") or 0) >= cutoff]
+        photo_rows = [
+            p
+            for p in photo_rows
+            if float(p.get("captured_ts") or p.get("created_ts") or 0) >= cutoff
+        ]
+        edge_rows = [e for e in edge_rows if float(e.get("ts") or 0) >= cutoff]
+    if start_ts is not None:
+        alerts = [a for a in alerts if float(a.get("ts") or 0) >= float(start_ts)]
+        edge_rows = [e for e in edge_rows if float(e.get("ts") or 0) >= float(start_ts)]
+    if end_ts is not None:
+        alerts = [a for a in alerts if float(a.get("ts") or 0) <= float(end_ts)]
+        edge_rows = [e for e in edge_rows if float(e.get("ts") or 0) <= float(end_ts)]
+    events = build_event_feed(
+        alerts=alerts,
+        photos=photo_rows,
+        edge_events=edge_rows,
+        limit=limit,
+    )
+    return {"events": events, "limit": limit, "count": len(events)}
+
+
+@app.get("/api/reports/pool")
+async def api_reports_pool(
+    start_ts: float = Query(...),
+    end_ts: float = Query(...),
+    limit: int = Query(default=300, ge=1, le=1000),
+) -> dict:
+    """Events + tagged images gated to a report timeline window."""
+    if end_ts < start_ts:
+        raise HTTPException(400, "end_ts must be >= start_ts")
+    fetch_n = min(max(limit * 2, limit), 1000)
+    alerts = [
+        a
+        for a in telemetry.list_alerts(limit=fetch_n)
+        if float(start_ts) <= float(a.get("ts") or 0) <= float(end_ts)
+    ]
+    photo_rows = photos.list_photos(
+        since_ts=start_ts, until_ts=end_ts, limit=fetch_n
+    ).get("photos") or []
+    edge_rows = [
+        e
+        for e in telemetry.list_edge_events(limit=fetch_n)
+        if float(start_ts) <= float(e.get("ts") or 0) <= float(end_ts)
+    ]
+    events = build_event_feed(
+        alerts=alerts,
+        photos=[],  # photos listed separately for image picking
+        edge_events=edge_rows,
+        limit=limit,
+    )
+    return {
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "events": events,
+        "photos": photo_rows[:limit],
+        "snippets": {
+            "events": {e["id"]: snippet_for_event(e) for e in events},
+            "photos": {str(p["id"]): snippet_for_photo(p) for p in photo_rows[:limit]},
+        },
+    }
+
+
+@app.get("/api/reports")
+async def api_reports_list(
+    q: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict:
+    return {"reports": reports.list_reports(q=q, limit=limit)}
+
+
+@app.post("/api/reports")
+async def api_reports_create(body: ReportCreate) -> dict:
+    report = reports.create(
+        title=body.title,
+        start_ts=body.start_ts,
+        end_ts=body.end_ts,
+        body=body.body if body.body not in (None, "") else None,
+        meta=body.meta,
+    )
+    return {"ok": True, "report": report}
+
+
+@app.get("/api/reports/{report_id}")
+async def api_reports_get(report_id: str) -> dict:
+    report = reports.get(report_id)
+    if not report:
+        raise HTTPException(404, "report not found")
+    return {"report": report}
+
+
+@app.patch("/api/reports/{report_id}")
+async def api_reports_patch(report_id: str, body: ReportPatch) -> dict:
+    report = reports.update(
+        report_id,
+        title=body.title,
+        start_ts=body.start_ts,
+        end_ts=body.end_ts,
+        body=body.body,
+        meta=body.meta,
+    )
+    if not report:
+        raise HTTPException(404, "report not found")
+    return {"ok": True, "report": report}
+
+
+@app.delete("/api/reports/{report_id}")
+async def api_reports_delete(report_id: str) -> dict:
+    if not reports.delete(report_id):
+        raise HTTPException(404, "report not found")
+    return {"ok": True}
+
+
+@app.get("/api/reports/{report_id}/export.md")
+async def api_reports_export_md(report_id: str) -> Response:
+    try:
+        filename, body = reports.export_markdown(report_id)
+    except KeyError:
+        raise HTTPException(404, "report not found") from None
+    return Response(
+        content=body.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/reports/{report_id}/export.pdf")
+async def api_reports_export_pdf(report_id: str) -> Response:
+    try:
+        filename, data = reports.export_pdf(report_id)
+    except KeyError:
+        raise HTTPException(404, "report not found") from None
+    except Exception as exc:
+        raise HTTPException(500, f"PDF export failed: {exc}") from exc
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/reports/{report_id}/export.docx")
+async def api_reports_export_docx(report_id: str) -> Response:
+    try:
+        filename, data = reports.export_docx(report_id)
+    except KeyError:
+        raise HTTPException(404, "report not found") from None
+    except Exception as exc:
+        raise HTTPException(500, f"Word export failed: {exc}") from exc
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.post("/api/edge/events")
@@ -502,6 +813,112 @@ async def api_edge_event_audio(event_id: int) -> Response:
     return Response(content=path.read_bytes(), media_type="audio/wav")
 
 
+@app.get("/api/photos")
+async def api_photos_list(
+    day: str | None = Query(default=None),
+    tag: str | None = Query(default=None),
+    source: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    since_ts: float | None = Query(default=None),
+    until_ts: float | None = Query(default=None),
+    limit: int = Query(default=60, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    return photos.list_photos(
+        day=day,
+        tag=tag,
+        source=source,
+        q=q,
+        since_ts=since_ts,
+        until_ts=until_ts,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/photos/days")
+async def api_photos_days(limit: int = Query(default=90, ge=1, le=366)) -> dict:
+    return {"days": photos.list_days(limit=limit)}
+
+
+@app.get("/api/photos/tags")
+async def api_photos_tags(limit: int = Query(default=200, ge=1, le=1000)) -> dict:
+    return {"tags": photos.list_tags(limit=limit)}
+
+
+@app.post("/api/photos")
+async def api_photos_upload(
+    file: UploadFile = File(...),
+    tags: str | None = Form(default=None),
+    note: str | None = Form(default=None),
+    captured_ts: str | None = Form(default=None),
+    source: str | None = Form(default="upload"),
+    camera_id: str | None = Form(default=None),
+) -> dict:
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "empty file")
+    stamp = float(captured_ts) if captured_ts else time.time()
+    try:
+        photo = photos.ingest_bytes(
+            data,
+            source=(source or "upload").strip() or "upload",
+            captured_ts=stamp,
+            camera_id=camera_id,
+            original_name=file.filename,
+            mime=file.content_type,
+            note=note,
+            tags=tags,
+            meta={"upload_filename": file.filename},
+            ext=Path(file.filename or "").suffix or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "photo": photo}
+
+
+@app.get("/api/photos/{photo_id}")
+async def api_photos_get(photo_id: int) -> dict:
+    photo = photos.get(photo_id)
+    if not photo:
+        raise HTTPException(404, "photo not found")
+    return {"photo": photo}
+
+
+@app.get("/api/photos/{photo_id}/file")
+async def api_photos_file(photo_id: int) -> Response:
+    photo = photos.get(photo_id)
+    if not photo:
+        raise HTTPException(404, "photo not found")
+    path = photos.absolute_path(photo)
+    if not path.is_file():
+        raise HTTPException(404, "photo file missing on disk")
+    mime = photo.get("mime") or "image/jpeg"
+    return Response(content=path.read_bytes(), media_type=mime)
+
+
+@app.patch("/api/photos/{photo_id}")
+async def api_photos_patch(photo_id: int, body: PhotoPatch) -> dict:
+    photo = photos.update_photo(
+        photo_id,
+        note=body.note,
+        tags=body.tags,
+        replace_tags=body.replace_tags or body.tags is not None,
+        add_tags=body.add_tags,
+        remove_tags=body.remove_tags,
+    )
+    if not photo:
+        raise HTTPException(404, "photo not found")
+    return {"ok": True, "photo": photo}
+
+
+@app.delete("/api/photos/{photo_id}")
+async def api_photos_delete(photo_id: int) -> dict:
+    if not photos.delete_photo(photo_id):
+        raise HTTPException(404, "photo not found")
+    return {"ok": True}
+
+
 @app.get("/api/cameras")
 async def api_cameras() -> dict:
     return {"cameras": camera_manager.list()}
@@ -533,6 +950,41 @@ async def api_snapshot(camera_id: str) -> Response:
     if not jpeg:
         raise HTTPException(503, "no frame yet")
     return Response(content=jpeg, media_type="image/jpeg")
+
+
+@app.post("/api/cameras/{camera_id}/archive-snapshot")
+async def api_camera_archive_snapshot(
+    camera_id: str, body: CameraArchiveBody | None = None
+) -> dict:
+    w = camera_manager.get(camera_id)
+    if not w:
+        raise HTTPException(404, "camera not found")
+    jpeg = w.latest_jpeg()
+    if not jpeg:
+        raise HTTPException(503, "no frame yet")
+    status = w.status()
+    meta = {
+        "kind": "snapshot",
+        "camera_id": camera_id,
+        "detector": status.get("detector"),
+        "objects": status.get("last_objects") or [],
+    }
+    combined = object_tags_from_meta(meta)
+    if body and body.tags is not None:
+        combined = combined + _parse_tag_list(body.tags)
+    photo = photos.ingest_bytes(
+        jpeg,
+        source="camera",
+        captured_ts=time.time(),
+        camera_id=camera_id,
+        original_name=f"{camera_id}_snapshot.jpg",
+        mime="image/jpeg",
+        note=(body.note if body else None),
+        tags=combined,
+        meta=meta,
+        ext=".jpg",
+    )
+    return {"ok": True, "photo": photo}
 
 
 @app.get("/api/cameras/{camera_id}/stream")

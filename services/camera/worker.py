@@ -119,16 +119,23 @@ class CameraWorker:
 
     def _open_capture(self) -> cv2.VideoCapture | None:
         device = self.config.device
-        # OpenCV accepts index or path
+        if not device:
+            return None
+        # OpenCV accepts index or path. Prefer the path so USB by-path
+        # bindings stay attached to the same camera.
         src: Any
-        if device.startswith("/dev/video"):
-            try:
-                src = int(device.replace("/dev/video", ""))
-            except ValueError:
-                src = device
+        if device.startswith("/dev/video") and device.replace("/dev/video", "").isdigit():
+            src = int(device.replace("/dev/video", ""))
         else:
             src = device
         cap = cv2.VideoCapture(src, cv2.CAP_V4L2)
+        if not cap.isOpened() and isinstance(src, str):
+            try:
+                resolved = str(Path(src).resolve())
+            except OSError:
+                resolved = src
+            if resolved.startswith("/dev/video") and resolved.replace("/dev/video", "").isdigit():
+                cap = cv2.VideoCapture(int(resolved.replace("/dev/video", "")), cv2.CAP_V4L2)
         if not cap.isOpened():
             cap = cv2.VideoCapture(src)
         if not cap.isOpened():
@@ -235,6 +242,12 @@ class CameraWorker:
                 self.state.running = False
                 self.state.last_error = "disabled"
                 self._stop.wait(1.0)
+                continue
+
+            if not self.config.device:
+                self.state.running = False
+                self.state.last_error = "waiting for camera"
+                self._stop.wait(2.0)
                 continue
 
             cap = self._open_capture()

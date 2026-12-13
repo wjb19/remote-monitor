@@ -9,6 +9,7 @@ Wildlife / IoT lab: main host (cameras, CV, ChirpStack, dashboard), Jetson Nano 
 | [docs/jetson.md](docs/jetson.md) | Nano bring-up, Wi-Fi, SX1302, GPS, hub discovery |
 | [docs/tk1.md](docs/tk1.md) | TK1 bring-up, static `192.168.8.2`, agent |
 | [docs/lora-e5.md](docs/lora-e5.md) | E5 edge nodes, ADS1115 + MQ array, firmware / flash |
+| [docs/wyze-cam-v3.md](docs/wyze-cam-v3.md) | Wyze Cam v3 Wi-Fi setup and hub import |
 | [firmware/lora-e5-gas/README.md](firmware/lora-e5-gas/README.md) | Gas-node sketch wiring + flash notes |
 
 ## Hosts
@@ -42,9 +43,9 @@ docker compose -f deploy/main/docker-compose.yml up -d
 ### Dashboard tabs
 
 - **Time series** — all metrics; single chart or configurable matrix of every series
-- **Cameras** — hub feeds + edge motion windows
-- **Jetson** — reachability, POM voltage, ambient board temp (AO-therm), LoRa-E5
-- **TK1** — supply, ambient board temp (`Tboard_tegra`), motion
+- **Hub** — this host, disk, and each attached Arducam
+- **Cameras** — one card per hub camera, plus edge motion windows
+- **Station 1 / Station 2** — field-station reachability, power, and temperature
 - **Map & GPS** — OpenStreetMap centered on LoRa gateway GPS when available; map features
 - **Alerts & config** — voltage threshold, notifications stub, motion window
 

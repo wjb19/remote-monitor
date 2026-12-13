@@ -1,6 +1,6 @@
 # LoRa-E5 gas node (ADS1115 + MQ array)
 
-Stock Seeed AT firmware on the LoRa-E5 has **no I2C/ADC commands**. This sketch replaces it so the Jetson can poll the ADS1115 over USB UART (`/dev/ttyUSB0`).
+Stock Seeed AT firmware on the LoRa-E5 has **no I2C/ADC commands**. This sketch replaces it so the Jetson can poll the ADS1115 over USB UART (`/dev/ttyUSB0`), and publishes the STM32WLE5 die temperature / VDDA as `AT+TEMP` / `AT+VDD` for the hub time-series store.
 
 Full lab notes (payload, agent metrics, roadmap): [docs/lora-e5.md](../../docs/lora-e5.md).
 
@@ -32,7 +32,7 @@ Or manually:
 3. `pio run -t upload`
 4. USB serial: `AT` → `+AT: OK`, `AT+GAS` → millivolt readings
 
-Flashing **erases** the factory LoRaWAN AT image. LoRaWAN uplink of `gas_ads1115_v1` can be added later; USB poll is first.
+Flashing **erases** the factory LoRaWAN AT image. This sketch speaks both USB AT and native OTAA LoRaWAN (US915 / ChirpStack `us915_0`). Keys live in `include/lorawan_keys.h`.
 
 ## Jetson poller
 

@@ -26,10 +26,11 @@ Firmware lives in [`firmware/lora-e5-gas/`](../firmware/lora-e5-gas/). It replac
 | Command | Response |
 |---------|----------|
 | `AT` | `+AT: OK` |
-| `AT+VER` | `+VER: rmlab-gas 0.1.0` |
-| `AT+TEMP` | `+TEMP: …` (placeholder until die-temp is wired) |
-| `AT+VDD` | `+VDD: …V` |
+| `AT+VER` | `+VER: rmlab-gas 0.1.2` |
+| `AT+TEMP` | `+TEMP: …` (STM32WLE5 die temperature, °C) |
+| `AT+VDD` | `+VDD: …V` (VDDA from VREFINT) |
 | `AT+GAS` | `+GAS: mq2_mv=…,mq8_mv=…,mq135_mv=…,mq5_mv=…` |
+| `AT+I2CSCAN` | `+I2C: sda=PA15 scl=PB15 …` |
 
 Flashing **erases** factory LoRaWAN AT. USB poll is the first milestone; LoRaWAN uplink of the same payload comes next.
 
@@ -65,7 +66,7 @@ openocd -f interface/stlink.cfg -f target/stm32wlx.cfg \
 
 Samples are posted as hub metrics:
 
-- `lora_e5.temperature_c`, `lora_e5.vdd_v`, `lora_e5.mq*_mv`
+- `lora_e5.temperature_c`, `lora_e5.vdd_v`, `lora_e5.mq*_mv` (USB poll; shown on Time series + LoRa gateway tab)
 - `node.*` mirrors with `transport=usb-uart` (same decode path as LoRaWAN uplinks)
 
 Deploy with `./scripts/deploy-jetson.sh`. Health: `GET http://<jetson>:8090/api/lora_e5`.
@@ -89,7 +90,15 @@ Profiles `1` (`temp_v1`) and `2` (`temp_humi_v1`) remain supported.
 ## Roadmap
 
 1. **Done (hub/agent):** payload codec, USB poller, metrics, firmware sketch, flash script  
-2. **Next:** ST-Link flash of `rmlab-gas`, confirm `AT+GAS` on Jetson USB  
-3. **Then:** LoRaWAN uplink of `gas_ads1115_v1` from the same firmware  
-4. **Optional:** duplicate MQ array on Jetson header I2C with the same channel map  
-5. **Later:** convert raw mV to engineering units (calibration / Rs/R0 curves)
+2. **Done:** die `AT+TEMP` / `AT+VDD` → `lora_e5.temperature_c` time series on the hub  
+3. **Done:** native OTAA LoRaWAN (`rmlab-gas` 0.2.x) → ChirpStack `e5-gas-1` / `node.*` with `transport=lorawan`  
+4. **Next:** confirm ADS1115 `AT+GAS` once the ADC is wired/replaced; then uplink `gas_ads1115_v1`  
+5. **Optional:** duplicate MQ array on Jetson header I2C with the same channel map  
+6. **Later:** convert raw mV to engineering units (calibration / Rs/R0 curves)
+
+## LoRaWAN (US915)
+
+- Firmware uses **STM32duinoLoRaWAN**, region **US915**, OTAA, fPort **10**, `temp_v1` payload (same codec as USB).
+- Credentials: `firmware/lora-e5-gas/include/lorawan_keys.h` (ChirpStack device `e5-gas-1`).
+- Packet forwarder must listen on **US915 sub-band 0** (902.3–903.7 MHz + 903.0 MHz 500 kHz). `deploy/jetson/global_conf.json` is aligned to that; earlier 904.3/905.0 centers were sub-band 1 and would not hear joins.
+- Keep USB attached for power/AT while validating radio. Unplug only when the module has another 3.3/5 V supply.

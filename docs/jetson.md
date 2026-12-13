@@ -53,7 +53,7 @@ Ambient board temperature on the Nano uses **AO-therm** (`jetson.tboard_c`), fur
 
 ## LoRaWAN gateway
 
-The HAT is the Waveshare SX1302/SX1303 LoRaWAN Gateway HAT. The concentrator answered chip id `0016C001F11F5052`. `lora_pkt_fwd` runs from `/home/bill/sx1302_hal/packet_forwarder` with `/etc/rmlab/global_conf.json`. The repo copy is `deploy/jetson/global_conf.json`. `gps_tty_path` is `/dev/ttyTHS1`. Gateway id and UDP port 1700 are in that file; `server_address` is kept aligned with the hub by `hub_discover`.
+The HAT is the Waveshare SX1302/SX1303 LoRaWAN Gateway HAT. The concentrator answered chip id `0016C001F11F5052`. `lora_pkt_fwd` runs from `/home/bill/sx1302_hal/packet_forwarder` with `/etc/rmlab/global_conf.json`. The repo copy is `deploy/jetson/global_conf.json`. `gps_tty_path` is `/dev/ttyTHS1`. Gateway id and UDP port 1700 are in that file; `server_address` is kept aligned with the hub by `hub_discover`. Radios are tuned for **US915 sub-band 0** (`radio_0` 902.7 MHz, `radio_1` 903.4 MHz) to match ChirpStack `us915_0`.
 
 Header SPI on this Nano is not a live MMIO block. Do not map `0x7000d400`. `deploy/jetson/reset_lgw_jetson.py` writes the pinmux at `0x70003000` (PC0–PC3, offsets `0x50`, `0x54`, `0x58`, `0x5C`) and drives Jetson.GPIO BOARD pins:
 

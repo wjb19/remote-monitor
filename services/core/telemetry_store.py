@@ -82,6 +82,16 @@ class TelemetryStore:
                   meta TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_map_features_type ON map_features(marker_type);
+
+                CREATE TABLE IF NOT EXISTS station_meta (
+                  station_id TEXT PRIMARY KEY,
+                  updated_ts REAL NOT NULL,
+                  latitude REAL,
+                  longitude REAL,
+                  altitude_m REAL,
+                  location_mode TEXT,
+                  meta TEXT
+                );
                 """
             )
             # defaults
@@ -421,6 +431,82 @@ class TelemetryStore:
                 item["meta"] = {}
             events.append(item)
         return events
+
+    def get_station_overrides(self) -> dict[str, dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT station_id, updated_ts, latitude, longitude, altitude_m, location_mode, meta
+                FROM station_meta
+                """
+            ).fetchall()
+        out: dict[str, dict] = {}
+        for row in rows:
+            item = {
+                "updated_ts": row["updated_ts"],
+                "latitude": row["latitude"],
+                "longitude": row["longitude"],
+                "altitude_m": row["altitude_m"],
+                "location_mode": row["location_mode"],
+            }
+            try:
+                item["meta"] = json.loads(row["meta"] or "{}")
+            except Exception:
+                item["meta"] = {}
+            out[str(row["station_id"])] = item
+        return out
+
+    def set_station_location(self, station_id: str, data: dict) -> dict:
+        sid = str(station_id).strip()
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            current = conn.execute(
+                """
+                SELECT latitude, longitude, altitude_m, location_mode, meta
+                FROM station_meta WHERE station_id=?
+                """,
+                (sid,),
+            ).fetchone()
+            meta = {}
+            if current and current["meta"]:
+                try:
+                    meta = json.loads(current["meta"])
+                except Exception:
+                    meta = {}
+            if data.get("meta") and isinstance(data["meta"], dict):
+                meta.update(data["meta"])
+
+            def _pick(key: str, cast=float):
+                if key in data and data[key] is not None:
+                    return cast(data[key]) if cast is not str else str(data[key]).strip()
+                if current is not None and current[key] is not None:
+                    return current[key]
+                return None
+
+            conn.execute(
+                """
+                INSERT INTO station_meta(
+                  station_id, updated_ts, latitude, longitude, altitude_m, location_mode, meta
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(station_id) DO UPDATE SET
+                  updated_ts=excluded.updated_ts,
+                  latitude=excluded.latitude,
+                  longitude=excluded.longitude,
+                  altitude_m=excluded.altitude_m,
+                  location_mode=excluded.location_mode,
+                  meta=excluded.meta
+                """,
+                (
+                    sid,
+                    now,
+                    _pick("latitude"),
+                    _pick("longitude"),
+                    _pick("altitude_m"),
+                    _pick("location_mode", str),
+                    json.dumps(meta),
+                ),
+            )
+        return self.get_station_overrides().get(sid) or {}
 
     def prune_points(self, keep_days: float = 14.0) -> int:
         cutoff = time.time() - keep_days * 86400

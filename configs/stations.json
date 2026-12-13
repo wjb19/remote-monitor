@@ -1,0 +1,32 @@
+{
+  "stations": [
+    {
+      "id": "station1",
+      "label": "Station 1",
+      "platform": "jetson-nano",
+      "role": "gateway",
+      "agent": "jetson",
+      "metric_prefix": "jetson",
+      "description": "LoRaWAN gateway + USB edge bring-up board",
+      "location_mode": "gateway_gps",
+      "latitude": null,
+      "longitude": null,
+      "altitude_m": null,
+      "capabilities": ["discover", "voltage", "thermal", "motion_config", "lora_gateway"]
+    },
+    {
+      "id": "station2",
+      "label": "Station 2",
+      "platform": "jetson-tk1",
+      "role": "motion",
+      "agent": "tk1",
+      "metric_prefix": "tk1",
+      "description": "Motion / supply-current edge board",
+      "location_mode": "fixed",
+      "latitude": null,
+      "longitude": null,
+      "altitude_m": null,
+      "capabilities": ["thermal", "supply_current"]
+    }
+  ]
+}

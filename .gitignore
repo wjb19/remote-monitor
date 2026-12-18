@@ -10,3 +10,4 @@ build/
 libdeps/
 .pio/
 .platformio/
+firmware/lora-e5-gas/include/lorawan_keys.h

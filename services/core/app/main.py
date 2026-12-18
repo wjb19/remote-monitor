@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -36,7 +36,20 @@ from core.report_archive import (  # noqa: E402
     snippet_for_event,
     snippet_for_photo,
 )
-from core.stations import build_stations, default_stations_path, load_station_defs  # noqa: E402
+from core.stations import (  # noqa: E402
+    AGENT_TYPES,
+    LOCATION_MODES,
+    PLATFORM_LABELS,
+    build_stations,
+    default_stations_path,
+    generate_station_token,
+    hash_station_token,
+    load_station_defs,
+    setup_command,
+    slugify_station_id,
+    verify_station_token,
+)
+from core.switches import DRIVER_LABELS, SUPPORTED_DRIVERS, SwitchController  # noqa: E402
 from core.telemetry_store import TelemetryStore  # noqa: E402
 from rmlab_shared.settings import MainSettings  # noqa: E402
 
@@ -56,11 +69,35 @@ reports = ReportArchive(
     ),
 )
 locator = JetsonLocator(settings, settings.data_root)
+switches = SwitchController(telemetry)
 STARTED = time.time()
 WEB = ROOT / "web" / "public"
 EDGE_DIR = settings.data_root / "edge_events"
 EDGE_DIR.mkdir(parents=True, exist_ok=True)
-STATION_DEFS = load_station_defs(default_stations_path(ROOT))
+STATION_AGENT_FILE = ROOT / "services" / "station_agent" / "agent.py"
+telemetry.seed_stations_if_empty(load_station_defs(default_stations_path(ROOT)))
+
+
+def _hub_base_url() -> str:
+    return f"http://{advertise_host()}:{settings.port}"
+
+
+def _build_all_stations(
+    *,
+    jetson: dict | None,
+    tk1: dict | None,
+    telemetry_latest: dict,
+    gateway_fix: dict | None,
+) -> list[dict]:
+    return build_stations(
+        telemetry.list_stations(),
+        jetson=jetson,
+        tk1=tk1,
+        telemetry_latest=telemetry_latest,
+        gateway_fix=gateway_fix,
+        overrides=telemetry.get_station_overrides(),
+        latest_fn=telemetry.latest,
+    )
 
 
 def advertise_host() -> str:
@@ -139,12 +176,14 @@ async def lifespan(_app: FastAPI):
         run_mqtt_ingest(telemetry, settings.mqtt_host, settings.mqtt_port)
     )
     discover_task = asyncio.create_task(locator.watch())
+    switch_task = asyncio.create_task(switches.watch())
     try:
         yield
     finally:
+        switch_task.cancel()
         discover_task.cancel()
         mqtt_task.cancel()
-        for task in (discover_task, mqtt_task):
+        for task in (switch_task, discover_task, mqtt_task):
             try:
                 await task
             except asyncio.CancelledError:
@@ -210,6 +249,86 @@ class StationLocationPatch(BaseModel):
     longitude: float | None = Field(default=None, ge=-180, le=180)
     altitude_m: float | None = None
     location_mode: str | None = Field(default=None, min_length=1, max_length=40)
+
+
+class StationCreate(BaseModel):
+    id: str | None = Field(default=None, max_length=60)
+    label: str = Field(min_length=1, max_length=120)
+    platform: str = Field(default="raspberry-pi", min_length=1, max_length=40)
+    role: str = Field(default="edge", min_length=1, max_length=40)
+    agent: str = Field(default="generic", min_length=1, max_length=40)
+    metric_prefix: str | None = Field(default=None, max_length=60)
+    description: str | None = Field(default="", max_length=4000)
+    capabilities: list[str] | None = None
+    location_mode: str = Field(default="fixed", min_length=1, max_length=40)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    altitude_m: float | None = None
+
+
+class StationPatch(BaseModel):
+    label: str | None = Field(default=None, min_length=1, max_length=120)
+    platform: str | None = Field(default=None, min_length=1, max_length=40)
+    role: str | None = Field(default=None, min_length=1, max_length=40)
+    agent: str | None = Field(default=None, min_length=1, max_length=40)
+    metric_prefix: str | None = Field(default=None, max_length=60)
+    description: str | None = Field(default=None, max_length=4000)
+    capabilities: list[str] | None = None
+    location_mode: str | None = Field(default=None, min_length=1, max_length=40)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    altitude_m: float | None = None
+    clear_location: bool | None = None
+
+
+class StationHeartbeat(BaseModel):
+    ts: float | None = None
+    hostname: str | None = None
+    uptime_s: float | None = None
+    disk: dict | None = None
+    load_avg: list[float] | None = None
+    mem: dict | None = None
+    thermal: dict | None = None
+    voltage: dict | None = None
+    supply: dict | None = None
+    tcpu_c: float | None = None
+    tboard_c: float | None = None
+    voltage_in: float | None = None
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    altitude_m: float | None = None
+    points: list[dict] | None = None
+
+
+class SwitchCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str | None = Field(default="", max_length=4000)
+    driver: str = Field(default="shelly_rpc", min_length=1, max_length=40)
+    host: str | None = Field(default="", max_length=255)
+    channel: int = Field(default=0, ge=0, le=32)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    altitude_m: float | None = None
+    config: dict | None = None
+
+
+class SwitchPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=4000)
+    driver: str | None = Field(default=None, min_length=1, max_length=40)
+    host: str | None = Field(default=None, max_length=255)
+    channel: int | None = Field(default=None, ge=0, le=32)
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    altitude_m: float | None = None
+    clear_location: bool | None = None
+    config: dict | None = None
+
+
+class SwitchStateBody(BaseModel):
+    state: str | None = None
+    on: bool | None = None
+    toggle: bool | None = None
 
 
 class MotionConfigPatch(BaseModel):
@@ -345,13 +464,11 @@ async def status() -> dict:
         "alert_config": telemetry.get_alert_config(),
         "recent_alerts": telemetry.list_alerts(limit=5),
     }
-    stations = build_stations(
-        STATION_DEFS,
+    stations = _build_all_stations(
         jetson=jetson_payload,
         tk1=tk1_payload,
         telemetry_latest=telemetry_blob,
         gateway_fix=telemetry_blob.get("location"),
-        overrides=telemetry.get_station_overrides(),
     )
     return {
         "main": {
@@ -430,6 +547,7 @@ async def api_map_features() -> dict:
             "station",
             "gateway",
             "camera",
+            "switch",
             "sensor",
             "spring",
             "tree",
@@ -456,8 +574,7 @@ async def api_stations() -> dict:
         "tk1"
     ) or {"ok": False, "error": "jetson offline"}
     location = telemetry.latest_location()
-    stations = build_stations(
-        STATION_DEFS,
+    stations = _build_all_stations(
         jetson=jetson_payload,
         tk1=tk1_payload,
         telemetry_latest={
@@ -471,15 +588,202 @@ async def api_stations() -> dict:
             "tk1_tcpu_c": telemetry.latest("tk1.tcpu_c"),
         },
         gateway_fix=location,
-        overrides=telemetry.get_station_overrides(),
     )
-    return {"stations": stations}
+    return {
+        "stations": stations,
+        "platforms": [{"id": k, "label": v} for k, v in PLATFORM_LABELS.items()],
+        "agent_types": list(AGENT_TYPES),
+        "location_modes": list(LOCATION_MODES),
+    }
+
+
+@app.get("/api/station-agent/agent.py", response_class=PlainTextResponse)
+async def api_station_agent_script() -> PlainTextResponse:
+    if not STATION_AGENT_FILE.is_file():
+        raise HTTPException(404, "station agent script not found")
+    return PlainTextResponse(
+        STATION_AGENT_FILE.read_text(encoding="utf-8"),
+        media_type="text/x-python",
+    )
+
+
+def _next_station_id(existing: set[str], raw: str | None, label: str) -> str:
+    base = slugify_station_id(raw or "")
+    if not base:
+        base = slugify_station_id(label) or "station"
+    if base in ("series", "hub", "cameras", "switches", "photos", "events", "reports", "lora", "map", "config"):
+        base = f"station-{base}"
+    if base not in existing:
+        return base
+    if raw:
+        raise HTTPException(409, f"station id '{base}' already exists")
+    n = 2
+    while f"{base}{n}" in existing:
+        n += 1
+    return f"{base}{n}"
+
+
+@app.post("/api/stations")
+async def api_stations_create(body: StationCreate) -> dict:
+    if body.agent not in AGENT_TYPES:
+        raise HTTPException(400, f"unsupported agent type: {body.agent}")
+    if body.location_mode not in LOCATION_MODES:
+        raise HTTPException(400, f"unsupported location_mode: {body.location_mode}")
+    if (body.latitude is None) != (body.longitude is None):
+        raise HTTPException(400, "provide both latitude and longitude, or leave both blank")
+    existing = {s["id"] for s in telemetry.list_stations()}
+    sid = _next_station_id(existing, body.id, body.label)
+    prefix = slugify_station_id(body.metric_prefix or sid).replace("-", "_") or sid.replace("-", "_")
+    token = generate_station_token() if body.agent == "generic" else None
+    token_hash = hash_station_token(token) if token else None
+    caps = body.capabilities if body.capabilities is not None else ["thermal"]
+    created = telemetry.add_station(
+        {
+            "id": sid,
+            "label": body.label,
+            "platform": body.platform,
+            "role": body.role,
+            "agent": body.agent,
+            "metric_prefix": prefix,
+            "description": body.description or "",
+            "capabilities": caps,
+            "location_mode": body.location_mode,
+            "latitude": body.latitude,
+            "longitude": body.longitude,
+            "altitude_m": body.altitude_m,
+        },
+        token_hash=token_hash,
+    )
+    resp: dict[str, Any] = {"ok": True, "station": created}
+    if token:
+        resp["token"] = token
+        resp["setup_command"] = setup_command(_hub_base_url(), sid, token)
+    return resp
+
+
+@app.patch("/api/stations/{station_id}")
+async def api_stations_patch(station_id: str, body: StationPatch) -> dict:
+    current = telemetry.get_station(station_id)
+    if not current:
+        raise HTTPException(404, "station not found")
+    updates = body.model_dump(exclude_unset=True)
+    if "agent" in updates and updates["agent"] not in AGENT_TYPES:
+        raise HTTPException(400, f"unsupported agent type: {updates['agent']}")
+    if "location_mode" in updates and updates["location_mode"] not in LOCATION_MODES:
+        raise HTTPException(400, f"unsupported location_mode: {updates['location_mode']}")
+    if not updates.get("clear_location"):
+        next_lat = updates["latitude"] if "latitude" in updates else current["latitude"]
+        next_lon = updates["longitude"] if "longitude" in updates else current["longitude"]
+        if (next_lat is None) != (next_lon is None):
+            raise HTTPException(400, "provide both latitude and longitude, or leave both blank")
+    if "metric_prefix" in updates and updates["metric_prefix"] is not None:
+        cleaned = slugify_station_id(updates["metric_prefix"]).replace("-", "_")
+        if not cleaned:
+            raise HTTPException(400, "invalid metric_prefix")
+        updates["metric_prefix"] = cleaned
+    updated = telemetry.update_station(station_id, updates)
+    if not updated:
+        raise HTTPException(404, "station not found")
+    return {"ok": True, "station": updated}
+
+
+@app.delete("/api/stations/{station_id}")
+async def api_stations_delete(station_id: str) -> dict:
+    if not telemetry.delete_station(station_id):
+        raise HTTPException(404, "station not found")
+    return {"ok": True}
+
+
+@app.post("/api/stations/{station_id}/token")
+async def api_stations_rotate_token(station_id: str) -> dict:
+    current = telemetry.get_station(station_id)
+    if not current:
+        raise HTTPException(404, "station not found")
+    token = generate_station_token()
+    telemetry.set_station_token_hash(station_id, hash_station_token(token))
+    return {
+        "ok": True,
+        "station_id": current["id"],
+        "token": token,
+        "setup_command": setup_command(_hub_base_url(), current["id"], token),
+    }
+
+
+@app.post("/api/stations/{station_id}/heartbeat")
+async def api_stations_heartbeat(
+    station_id: str, body: StationHeartbeat, request: Request
+) -> dict:
+    station = telemetry.get_station(station_id)
+    if not station:
+        raise HTTPException(404, "station not found")
+    token_hash = telemetry.get_station_token_hash(station_id)
+    if token_hash:
+        auth = request.headers.get("authorization") or ""
+        provided = ""
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+        if not provided:
+            provided = (request.headers.get("x-station-token") or "").strip()
+        if not verify_station_token(provided, token_hash):
+            raise HTTPException(401, "invalid or missing station token")
+
+    now = float(body.ts or time.time())
+    client_ip = request.client.host if request.client else None
+    health = {
+        "hostname": body.hostname,
+        "ip": client_ip,
+        "uptime_s": body.uptime_s,
+        "disk": body.disk,
+        "load_avg": body.load_avg,
+        "mem": body.mem,
+        "thermal": body.thermal,
+        "voltage": body.voltage,
+        "supply": body.supply,
+    }
+    telemetry.record_station_heartbeat(station_id, health, seen_ts=now)
+
+    prefix = station["metric_prefix"]
+    pts: list[dict] = []
+    if body.tcpu_c is not None:
+        pts.append({"metric": f"{prefix}.tcpu_c", "ts": now, "value": float(body.tcpu_c)})
+    if body.tboard_c is not None:
+        pts.append({"metric": f"{prefix}.tboard_c", "ts": now, "value": float(body.tboard_c)})
+    if body.voltage_in is not None:
+        pts.append({"metric": f"{prefix}.voltage_in", "ts": now, "value": float(body.voltage_in)})
+    if body.points:
+        for p in body.points:
+            if isinstance(p, dict) and p.get("metric") and p.get("value") is not None:
+                pts.append(
+                    {
+                        "metric": str(p["metric"]),
+                        "ts": float(p.get("ts") or now),
+                        "value": float(p["value"]),
+                        "tags": p.get("tags") or {"station": station_id},
+                    }
+                )
+    if pts:
+        telemetry.insert_points(pts)
+
+    if (
+        station.get("location_mode") == "agent_gps"
+        and body.latitude is not None
+        and body.longitude is not None
+    ):
+        telemetry.set_station_location(
+            station_id,
+            {
+                "latitude": body.latitude,
+                "longitude": body.longitude,
+                "altitude_m": body.altitude_m,
+                "location_mode": "agent_gps",
+            },
+        )
+    return {"ok": True, "station_id": station_id, "points_stored": len(pts)}
 
 
 @app.patch("/api/stations/{station_id}/location")
 async def api_station_location_patch(station_id: str, body: StationLocationPatch) -> dict:
-    known = {s["id"] for s in STATION_DEFS}
-    if station_id not in known:
+    if not telemetry.get_station(station_id):
         raise HTTPException(404, "station not found")
     override = telemetry.set_station_location(station_id, body.model_dump(exclude_none=True))
     return {"ok": True, "station_id": station_id, "location": override}
@@ -504,6 +808,110 @@ async def api_map_features_delete(feature_id: int) -> dict:
     if not telemetry.delete_map_feature(feature_id):
         raise HTTPException(404, "feature not found")
     return {"ok": True}
+
+
+@app.get("/api/switches")
+async def api_switches_list() -> dict:
+    return {
+        "switches": telemetry.list_switches(),
+        "drivers": [{"id": d, "label": DRIVER_LABELS.get(d, d)} for d in SUPPORTED_DRIVERS],
+    }
+
+
+@app.post("/api/switches")
+async def api_switches_create(body: SwitchCreate) -> dict:
+    if body.driver not in SUPPORTED_DRIVERS:
+        raise HTTPException(400, f"unsupported driver: {body.driver}")
+    if body.driver != "mock" and not (body.host or "").strip():
+        raise HTTPException(400, "host / IP is required for network switches")
+    if (body.latitude is None) != (body.longitude is None):
+        raise HTTPException(400, "provide both latitude and longitude, or leave both blank")
+    created = telemetry.add_switch(body.model_dump())
+    if created["driver"] != "mock" and created["host"]:
+        refreshed = await switches.refresh_one(created["id"])
+        if refreshed:
+            created = refreshed
+    return {"ok": True, "switch": created}
+
+
+@app.post("/api/switches/refresh")
+async def api_switches_refresh_all() -> dict:
+    return {"ok": True, "switches": await switches.refresh_all()}
+
+
+@app.get("/api/switches/{switch_id}")
+async def api_switches_get(switch_id: int) -> dict:
+    sw = telemetry.get_switch(switch_id)
+    if not sw:
+        raise HTTPException(404, "switch not found")
+    return {"switch": sw}
+
+
+@app.patch("/api/switches/{switch_id}")
+async def api_switches_patch(switch_id: int, body: SwitchPatch) -> dict:
+    current = telemetry.get_switch(switch_id)
+    if not current:
+        raise HTTPException(404, "switch not found")
+    updates = body.model_dump(exclude_unset=True)
+    next_driver = updates.get("driver") or current["driver"]
+    if next_driver not in SUPPORTED_DRIVERS:
+        raise HTTPException(400, f"unsupported driver: {next_driver}")
+    next_host = updates["host"] if "host" in updates and updates["host"] is not None else current["host"]
+    if next_driver != "mock" and not str(next_host or "").strip():
+        raise HTTPException(400, "host / IP is required for network switches")
+    if not updates.get("clear_location"):
+        next_lat = updates["latitude"] if "latitude" in updates else current["latitude"]
+        next_lon = updates["longitude"] if "longitude" in updates else current["longitude"]
+        if (next_lat is None) != (next_lon is None):
+            raise HTTPException(400, "provide both latitude and longitude, or leave both blank")
+    updated = telemetry.update_switch(switch_id, updates)
+    if not updated:
+        raise HTTPException(404, "switch not found")
+    if updated["driver"] != "mock" and any(k in updates for k in ("driver", "host", "channel")):
+        refreshed = await switches.refresh_one(switch_id)
+        if refreshed:
+            updated = refreshed
+    return {"ok": True, "switch": updated}
+
+
+@app.delete("/api/switches/{switch_id}")
+async def api_switches_delete(switch_id: int) -> dict:
+    if not telemetry.delete_switch(switch_id):
+        raise HTTPException(404, "switch not found")
+    return {"ok": True}
+
+
+@app.post("/api/switches/{switch_id}/refresh")
+async def api_switches_refresh_one(switch_id: int) -> dict:
+    updated = await switches.refresh_one(switch_id)
+    if not updated:
+        raise HTTPException(404, "switch not found")
+    return {"ok": True, "switch": updated}
+
+
+@app.post("/api/switches/{switch_id}/state")
+async def api_switches_set_state(switch_id: int, body: SwitchStateBody) -> dict:
+    current = telemetry.get_switch(switch_id)
+    if not current:
+        raise HTTPException(404, "switch not found")
+    if body.toggle:
+        target_on = current["state"] != "on"
+    elif body.on is not None:
+        target_on = bool(body.on)
+    elif body.state in ("on", "off"):
+        target_on = body.state == "on"
+    else:
+        raise HTTPException(400, "specify state ('on'/'off'), on (bool), or toggle (true)")
+    ok, updated, err = await switches.set_state(switch_id, target_on)
+    if not ok:
+        raise HTTPException(
+            502,
+            detail={
+                "message": err or "switch did not respond",
+                "switch": updated,
+            },
+        )
+    return {"ok": True, "switch": updated}
 
 
 @app.get("/api/alerts/config")

@@ -22,10 +22,12 @@
       <button type="button" class="tab active" data-tab="series" role="tab" aria-selected="true">Time series</button>
       <button type="button" class="tab" data-tab="hub" role="tab" aria-selected="false">Hub</button>
       <button type="button" class="tab" data-tab="cameras" role="tab" aria-selected="false">Cameras</button>
+      <button type="button" class="tab" data-tab="switches" role="tab" aria-selected="false">Switches</button>
       <button type="button" class="tab" data-tab="photos" role="tab" aria-selected="false">Photos</button>
       <button type="button" class="tab" data-tab="events" role="tab" aria-selected="false">Events</button>
       <button type="button" class="tab" data-tab="reports" role="tab" aria-selected="false">Reports</button>
       <span id="station-tab-slot" class="station-tab-slot"></span>
+      <button type="button" class="tab tab-add" id="tab-add-station" title="Add or edit stations">+ Station</button>
       <button type="button" class="tab" data-tab="lora" role="tab" aria-selected="false">LoRa gateway</button>
       <button type="button" class="tab" data-tab="map" role="tab" aria-selected="false">Map &amp; GPS</button>
       <button type="button" class="tab" data-tab="config" role="tab" aria-selected="false">Alerts &amp; config</button>
@@ -110,6 +112,50 @@
         <p class="muted">Recent clips uploaded from field stations. Detection stills also land in Photos.</p>
       </div>
       <div id="edge-events" class="cards"><p class="loading">Loading…</p></div>
+    </section>
+
+    <section id="tab-switches" class="tab-panel" role="tabpanel" hidden>
+      <div class="panel-head">
+        <h2>Switches</h2>
+        <p class="muted">Local network relays and smart plugs with optional GPS location. Tagged switches also load on the Map &amp; GPS tab.</p>
+      </div>
+      <div class="switch-layout">
+        <div class="switch-main">
+          <div class="btn-row" style="margin-bottom:0.85rem">
+            <button type="button" id="switches-refresh">Refresh all</button>
+            <span class="muted tiny" id="switches-meta"></span>
+          </div>
+          <div id="switch-list" class="cards"><p class="loading">Loading switches…</p></div>
+        </div>
+        <aside class="switch-side">
+          <h3 id="switch-form-title">Add switch</h3>
+          <form id="switch-form" class="stack-form">
+            <input type="hidden" id="switch-id" value="" />
+            <label>Name <input id="switch-name" required maxlength="120" placeholder="Bench plug 1" /></label>
+            <label>Driver
+              <select id="switch-driver">
+                <option value="shelly_rpc" selected>Shelly (Gen2/3/4 local RPC)</option>
+                <option value="tasmota">Tasmota (HTTP)</option>
+                <option value="mock">Mock (local test)</option>
+              </select>
+            </label>
+            <label>Host / IP <input id="switch-host" maxlength="255" placeholder="192.168.1.50" /></label>
+            <label>Channel <input id="switch-channel" type="number" min="0" max="32" step="1" value="0" /></label>
+            <label>Latitude <input id="switch-lat" type="number" step="any" placeholder="optional" /></label>
+            <label>Longitude <input id="switch-lon" type="number" step="any" placeholder="optional" /></label>
+            <label>Description
+              <textarea id="switch-desc" rows="3" maxlength="4000" placeholder="Connected load, enclosure, circuit notes…"></textarea>
+            </label>
+            <div class="btn-row">
+              <button type="submit">Save switch</button>
+              <button type="button" id="switch-clear" class="ghost">Clear</button>
+              <button type="button" id="switch-use-gps" class="ghost">Use latest GPS</button>
+              <button type="button" id="switch-delete" class="danger" hidden>Delete</button>
+            </div>
+            <p class="muted tiny" id="switch-status"></p>
+          </form>
+        </aside>
+      </div>
     </section>
 
     <section id="tab-photos" class="tab-panel" role="tabpanel" hidden>
@@ -308,8 +354,17 @@
       <div class="map-layout">
         <div id="map" class="map" aria-label="OpenStreetMap field view"></div>
         <aside class="map-side">
+          <h3>Layers</h3>
+          <div class="map-layers" id="map-layers">
+            <label><input type="checkbox" id="layer-stations" checked /> Stations</label>
+            <label><input type="checkbox" id="layer-switches" checked /> Switches</label>
+            <label><input type="checkbox" id="layer-features" checked /> Features</label>
+            <label><input type="checkbox" id="layer-gps" checked /> GPS track</label>
+          </div>
           <h3>Stations</h3>
           <div id="station-list" class="feature-list"><p class="muted">Loading…</p></div>
+          <h3>Switches</h3>
+          <div id="map-switch-list" class="feature-list"><p class="muted">None yet.</p></div>
           <h3>Add / edit feature</h3>
           <form id="feature-form" class="stack-form">
             <input type="hidden" id="feature-id" value="" />
@@ -320,6 +375,7 @@
                 <option value="tree">Tree</option>
                 <option value="sensor">Sensor</option>
                 <option value="camera">Camera</option>
+                <option value="switch">Switch</option>
                 <option value="station">Station</option>
                 <option value="gateway">Gateway</option>
                 <option value="water">Water</option>
@@ -403,6 +459,69 @@
             <span class="muted" id="motion-status"></span>
           </div>
         </article>
+      </div>
+      <div class="panel-head" id="config-stations" style="margin-top:1.75rem">
+        <h2>Stations</h2>
+        <p class="muted">Add or edit field stations dynamically. Generic stations use the zero-dependency Python 3 agent in <code>services/station_agent/agent.py</code> and push heartbeats to this hub.</p>
+      </div>
+      <div class="switch-layout">
+        <div class="switch-main">
+          <div id="station-manage-list" class="cards"><p class="loading">Loading stations…</p></div>
+        </div>
+        <aside class="switch-side">
+          <h3 id="sm-form-title">Add station</h3>
+          <form id="station-manage-form" class="stack-form">
+            <input type="hidden" id="sm-editing-id" value="" />
+            <label>Label <input id="sm-label" required maxlength="120" placeholder="Garden Pi" /></label>
+            <label>ID (slug, optional on create) <input id="sm-id" maxlength="40" placeholder="garden-pi" /></label>
+            <label>Platform
+              <select id="sm-platform">
+                <option value="raspberry-pi" selected>Raspberry Pi</option>
+                <option value="jetson-nano">Jetson Nano</option>
+                <option value="jetson-tk1">Jetson TK1</option>
+                <option value="generic">Edge device (generic Linux)</option>
+              </select>
+            </label>
+            <label>Agent type
+              <select id="sm-agent">
+                <option value="generic" selected>generic (push heartbeat)</option>
+                <option value="jetson">jetson (Jetson agent)</option>
+                <option value="tk1">tk1 (TK1 agent)</option>
+              </select>
+            </label>
+            <label>Role <input id="sm-role" maxlength="40" value="edge" placeholder="edge / sensor / gateway" /></label>
+            <label>Location mode
+              <select id="sm-loc-mode">
+                <option value="fixed" selected>Fixed coordinates</option>
+                <option value="gateway_gps">Follow gateway GPS</option>
+                <option value="agent_gps">From agent heartbeat GPS</option>
+              </select>
+            </label>
+            <label>Latitude <input id="sm-lat" type="number" step="any" placeholder="optional" /></label>
+            <label>Longitude <input id="sm-lon" type="number" step="any" placeholder="optional" /></label>
+            <label>Description
+              <textarea id="sm-desc" rows="2" maxlength="4000" placeholder="Hardware notes, sensors attached, location…"></textarea>
+            </label>
+            <div class="btn-row">
+              <button type="submit">Save station</button>
+              <button type="button" id="sm-clear" class="ghost">Clear</button>
+              <button type="button" id="sm-use-gps" class="ghost">Use latest GPS</button>
+            </div>
+            <div class="btn-row" id="sm-edit-actions" hidden>
+              <button type="button" id="sm-rotate-token" class="ghost">Rotate token</button>
+              <button type="button" id="sm-delete" class="danger">Delete</button>
+            </div>
+            <p class="muted tiny" id="sm-status"></p>
+          </form>
+          <div id="station-setup-box" class="setup-box" hidden>
+            <p class="tiny" style="margin:0 0 0.35rem"><strong>Agent setup (token shown once):</strong></p>
+            <pre id="station-setup-cmd" class="code-block"></pre>
+            <div class="btn-row">
+              <button type="button" id="station-setup-copy" class="ghost">Copy command</button>
+            </div>
+            <p class="muted tiny" id="station-deploy-hint" style="margin:0.4rem 0 0"></p>
+          </div>
+        </aside>
       </div>
       <div class="panel-head" style="margin-top:1.5rem">
         <h2>Recent alerts</h2>

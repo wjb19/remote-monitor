@@ -4,6 +4,7 @@ const MARKER_ICON = {
   gateway: "📡",
   station: "📡",
   camera: "📷",
+  switch: "⏻",
   sensor: "📟",
   spring: "💧",
   tree: "🌳",
@@ -18,12 +19,15 @@ const MARKER_ICON = {
 let cachedStatus = null;
 let cachedMetrics = [];
 let cachedStations = [];
+let cachedSwitches = [];
 let map = null;
 let gpsLayer = null;
 let featureLayer = null;
 let stationLayer = null;
+let switchLayer = null;
 let featureMarkers = new Map();
 let stationMarkers = new Map();
+let switchMarkers = new Map();
 let mapReady = false;
 let draftMarker = null;
 let mapUserMoved = false;
@@ -97,6 +101,11 @@ function tk1Body(status) {
   return jetsonBody(status).tk1 || {};
 }
 
+function isStationTabId(id) {
+  if (!id) return false;
+  return (cachedStations || []).some((s) => s.id === id);
+}
+
 /* -------- tabs -------- */
 
 function activateTab(id) {
@@ -116,6 +125,7 @@ function activateTab(id) {
   if (id === "photos") loadPhotosTab();
   if (id === "events") loadEventsTab();
   if (id === "reports") loadReportsTab();
+  if (id === "switches") loadSwitchesTab();
   if (id === "cameras") {
     loadCameras();
     if (cachedStatus) renderEdgeEvents(cachedStatus.edge_events || []);
@@ -124,7 +134,7 @@ function activateTab(id) {
     loadCameras();
     if (cachedStatus) renderHub(cachedStatus);
   }
-  if (String(id).startsWith("station") && cachedStatus) {
+  if (isStationTabId(id) && cachedStatus) {
     renderStationPanel(id, cachedStatus);
   }
 }
@@ -1563,13 +1573,29 @@ function ensureStationUi(stations) {
   const tabSlot = document.getElementById("station-tab-slot");
   const panels = document.getElementById("station-panels");
   if (!tabSlot || !panels) return;
-  const ids = stations.map((s) => s.id).join(",");
-  if (stationUiReady && tabSlot.dataset.ids === ids) return;
-  tabSlot.dataset.ids = ids;
+  const sig = stations
+    .map((s) =>
+      [
+        s.id,
+        s.label || "",
+        s.description || "",
+        s.platform || "",
+        s.agent || "",
+        (s.capabilities || []).join("|"),
+      ].join("~")
+    )
+    .join(";;");
+  if (stationUiReady && tabSlot.dataset.sig === sig) return;
+  const activeTab = document.querySelector(".tab.active");
+  const activeId = activeTab && activeTab.dataset.tab;
+  const wasInStationSlot = activeTab && activeTab.closest("#station-tab-slot");
+  tabSlot.dataset.sig = sig;
   tabSlot.innerHTML = stations
     .map(
       (s) =>
-        `<button type="button" class="tab" data-tab="${escapeHtml(s.id)}" role="tab" aria-selected="false">${escapeHtml(
+        `<button type="button" class="tab${s.id === activeId ? " active" : ""}" data-tab="${escapeHtml(
+          s.id
+        )}" role="tab" aria-selected="${s.id === activeId ? "true" : "false"}">${escapeHtml(
           s.label || s.id
         )}</button>`
     )
@@ -1602,10 +1628,14 @@ function ensureStationUi(stations) {
         <div class="scrub"><canvas class="station-chart" id="${escapeHtml(
           s.id
         )}-tboard-chart" width="1100" height="180" aria-label="${escapeHtml(s.label)} temperature"></canvas></div>`);
-      return `<section id="tab-${escapeHtml(s.id)}" class="tab-panel" role="tabpanel" hidden>
-        <div class="panel-head">
-          <h2>${escapeHtml(s.label || s.id)}</h2>
-          <p class="muted">${escapeHtml(s.description || s.platform_label || "Field station")}</p>
+      const isActive = s.id === activeId;
+      return `<section id="tab-${escapeHtml(s.id)}" class="tab-panel${isActive ? " active" : ""}" role="tabpanel"${isActive ? "" : " hidden"}>
+        <div class="panel-head station-panel-head">
+          <div>
+            <h2>${escapeHtml(s.label || s.id)}</h2>
+            <p class="muted">${escapeHtml(s.description || s.platform_label || "Field station")}</p>
+          </div>
+          <button type="button" class="ghost station-edit-btn" data-station="${escapeHtml(s.id)}">Edit station</button>
         </div>
         ${discover}
         <div id="${escapeHtml(s.id)}-cards" class="cards"><p class="loading">Loading…</p></div>
@@ -1614,6 +1644,9 @@ function ensureStationUi(stations) {
     })
     .join("");
   stationUiReady = true;
+  panels.querySelectorAll(".station-edit-btn").forEach((btn) => {
+    btn.addEventListener("click", () => openStationEditor(btn.dataset.station));
+  });
   panels.querySelectorAll(".station-discover").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const statusEl = panels.querySelector(`[data-discover-status="${btn.dataset.station}"]`);
@@ -1632,6 +1665,9 @@ function ensureStationUi(stations) {
       }
     });
   });
+  if (wasInStationSlot && !stations.some((s) => s.id === activeId)) {
+    activateTab("config");
+  }
 }
 
 function renderStationPanel(stationId, status) {
@@ -1654,6 +1690,12 @@ function renderStationPanel(stationId, status) {
       ["URL", escapeHtml(health.url || health.main_url || "—")],
       ...(health.ssh ? [["SSH", escapeHtml(health.ssh)]] : []),
       ...(health.discovery ? [["Discovery", escapeHtml(health.discovery.note || "—")]] : []),
+      ...(health.mem && health.mem.used_pct != null
+        ? [["Memory", `${health.mem.used_pct}% of ${health.mem.total_mb} MB`]]
+        : []),
+      ...(Array.isArray(health.load_avg) && health.load_avg.length
+        ? [["Load", escapeHtml(health.load_avg.join(", "))]]
+        : []),
       ["Disk", fmtBytesGb(health.disk)],
       [
         "Hub",
@@ -1806,10 +1848,223 @@ function renderStations(status) {
   ensureStationUi(stations);
   const active = document.querySelector(".tab.active");
   const activeId = active && active.dataset.tab;
-  if (activeId && String(activeId).startsWith("station")) {
+  if (activeId && isStationTabId(activeId)) {
     renderStationPanel(activeId, status);
   }
   renderStationList(stations);
+  renderStationMarkers(stations);
+  renderStationManageList(stations);
+}
+
+function renderStationManageList(stations) {
+  const root = document.getElementById("station-manage-list");
+  if (!root) return;
+  const rows = stations || [];
+  if (!rows.length) {
+    root.innerHTML = `<p class="muted">No stations configured. Use the form to add one.</p>`;
+    return;
+  }
+  root.innerHTML = rows
+    .map((s) => {
+      const locText = s.map_visible ? formatLocation(s.location) : "untagged";
+      const tokenNote = s.agent === "generic" ? (s.has_token ? "token set" : "no token") : "n/a";
+      return `<article class="card">
+        <div class="switch-card-head">
+          <h3>${MARKER_ICON.station} ${escapeHtml(s.label || s.id)}</h3>
+          ${badge(!!s.ok)}
+        </div>
+        <div class="row"><span class="muted">ID</span><span><code>${escapeHtml(s.id)}</code></span></div>
+        <div class="row"><span class="muted">Platform</span><span>${escapeHtml(s.platform_label || s.platform)}</span></div>
+        <div class="row"><span class="muted">Agent</span><span>${escapeHtml(s.agent || "generic")}</span></div>
+        <div class="row"><span class="muted">Auth</span><span>${escapeHtml(tokenNote)}</span></div>
+        <div class="row"><span class="muted">Location</span><span>${locText}</span></div>
+        ${s.description ? `<p class="muted tiny" style="margin:0.4rem 0 0">${escapeHtml(s.description)}</p>` : ""}
+        <div class="btn-row" style="margin-top:0.7rem">
+          <button type="button" class="ghost sm-open" data-station="${escapeHtml(s.id)}">Open tab</button>
+          <button type="button" class="ghost sm-edit" data-station="${escapeHtml(s.id)}">Edit</button>
+        </div>
+      </article>`;
+    })
+    .join("");
+  root.querySelectorAll(".sm-open").forEach((btn) => {
+    btn.addEventListener("click", () => activateTab(btn.dataset.station));
+  });
+  root.querySelectorAll(".sm-edit").forEach((btn) => {
+    btn.addEventListener("click", () => openStationEditor(btn.dataset.station));
+  });
+}
+
+function clearStationManageForm({ hideSetup = true } = {}) {
+  const form = document.getElementById("station-manage-form");
+  if (form) form.reset();
+  document.getElementById("sm-form-title").textContent = "Add station";
+  document.getElementById("sm-editing-id").value = "";
+  const idInput = document.getElementById("sm-id");
+  if (idInput) {
+    idInput.value = "";
+    idInput.readOnly = false;
+  }
+  document.getElementById("sm-role").value = "edge";
+  document.getElementById("sm-edit-actions").hidden = true;
+  document.getElementById("sm-status").textContent = "";
+  if (hideSetup) {
+    document.getElementById("station-setup-box").hidden = true;
+  }
+}
+
+function showStationSetupBox(stationId, cmd, token) {
+  const box = document.getElementById("station-setup-box");
+  const pre = document.getElementById("station-setup-cmd");
+  const hint = document.getElementById("station-deploy-hint");
+  if (!box || !pre) return;
+  pre.textContent = cmd || "";
+  if (hint) {
+    const hub = (cachedStatus && cachedStatus.main && cachedStatus.main.api) || window.location.origin;
+    hint.textContent = `Or deploy as a systemd service from the hub: RMLAB_STATION_TOKEN='${token || ""}' ./scripts/deploy-station.sh pi@<ip> ${stationId} ${hub}`;
+  }
+  box.hidden = false;
+}
+
+function openStationEditor(stationId) {
+  activateTab("config");
+  const sw = (cachedStations || []).find((s) => s.id === stationId);
+  if (sw) {
+    document.getElementById("sm-form-title").textContent = `Edit ${sw.label || sw.id}`;
+    document.getElementById("sm-editing-id").value = sw.id;
+    const idInput = document.getElementById("sm-id");
+    idInput.value = sw.id;
+    idInput.readOnly = true;
+    document.getElementById("sm-label").value = sw.label || "";
+    document.getElementById("sm-platform").value = sw.platform || "generic";
+    document.getElementById("sm-agent").value = sw.agent || "generic";
+    document.getElementById("sm-role").value = sw.role || "edge";
+    document.getElementById("sm-loc-mode").value = sw.location_mode || "fixed";
+    const loc = sw.location || sw;
+    document.getElementById("sm-lat").value = loc && loc.latitude != null ? String(loc.latitude) : "";
+    document.getElementById("sm-lon").value = loc && loc.longitude != null ? String(loc.longitude) : "";
+    document.getElementById("sm-desc").value = sw.description || "";
+    document.getElementById("sm-edit-actions").hidden = false;
+    document.getElementById("sm-status").textContent = "";
+    document.getElementById("station-setup-box").hidden = true;
+  } else {
+    clearStationManageForm();
+  }
+  const anchor = document.getElementById("config-stations");
+  if (anchor) anchor.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function bindStationManageUi() {
+  const addBtn = document.getElementById("tab-add-station");
+  if (addBtn) {
+    addBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openStationEditor(null);
+      const labelEl = document.getElementById("sm-label");
+      if (labelEl) labelEl.focus();
+    });
+  }
+  const form = document.getElementById("station-manage-form");
+  if (!form) return;
+
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const status = document.getElementById("sm-status");
+    const editingId = document.getElementById("sm-editing-id").value.trim();
+    const latRaw = document.getElementById("sm-lat").value.trim();
+    const lonRaw = document.getElementById("sm-lon").value.trim();
+    if ((latRaw === "") !== (lonRaw === "")) {
+      status.textContent = "Enter both latitude and longitude, or leave both blank.";
+      return;
+    }
+    const payload = {
+      label: document.getElementById("sm-label").value.trim(),
+      platform: document.getElementById("sm-platform").value,
+      agent: document.getElementById("sm-agent").value,
+      role: document.getElementById("sm-role").value.trim() || "edge",
+      location_mode: document.getElementById("sm-loc-mode").value,
+      description: document.getElementById("sm-desc").value,
+    };
+    if (!editingId) {
+      const rawId = document.getElementById("sm-id").value.trim();
+      if (rawId) payload.id = rawId;
+    }
+    if (latRaw !== "" && lonRaw !== "") {
+      payload.latitude = Number(latRaw);
+      payload.longitude = Number(lonRaw);
+    } else if (editingId) {
+      payload.clear_location = true;
+    }
+    status.textContent = "Saving…";
+    try {
+      const url = editingId ? `/api/stations/${encodeURIComponent(editingId)}` : "/api/stations";
+      const res = await fetch(url, {
+        method: editingId ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const hasSetup = !!(data.setup_command && data.station);
+      clearStationManageForm({ hideSetup: !hasSetup });
+      if (hasSetup) {
+        showStationSetupBox(data.station.id, data.setup_command, data.token);
+      }
+      status.textContent = editingId ? "Updated" : "Created";
+      await loadStatus();
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  });
+
+  document.getElementById("sm-clear").addEventListener("click", () => clearStationManageForm());
+  document.getElementById("sm-use-gps").addEventListener("click", async () => {
+    const status = document.getElementById("sm-status");
+    const data = await fetch("/api/locations?since_s=2592000&limit=10").then((r) => r.json());
+    const loc = data.latest;
+    if (!loc || !validLatLng(loc)) {
+      status.textContent = "No GPS fix available";
+      return;
+    }
+    document.getElementById("sm-lat").value = Number(loc.latitude).toFixed(6);
+    document.getElementById("sm-lon").value = Number(loc.longitude).toFixed(6);
+    status.textContent = "Filled from latest GPS";
+  });
+  document.getElementById("sm-rotate-token").addEventListener("click", async () => {
+    const id = document.getElementById("sm-editing-id").value.trim();
+    if (!id) return;
+    if (!confirm(`Generate a new token for ${id}? The previous token will stop working.`)) return;
+    const status = document.getElementById("sm-status");
+    try {
+      const res = await fetch(`/api/stations/${encodeURIComponent(id)}/token`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      showStationSetupBox(id, data.setup_command, data.token);
+      status.textContent = "Token rotated";
+      loadStatus();
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  });
+  document.getElementById("sm-delete").addEventListener("click", async () => {
+    const id = document.getElementById("sm-editing-id").value.trim();
+    if (!id) return;
+    if (!confirm(`Delete station "${id}"? Historical telemetry points will remain in the database.`)) return;
+    const res = await fetch(`/api/stations/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (res.ok) {
+      clearStationManageForm();
+      await loadStatus();
+    }
+  });
+  document.getElementById("station-setup-copy").addEventListener("click", async () => {
+    const cmd = document.getElementById("station-setup-cmd").textContent || "";
+    const status = document.getElementById("sm-status");
+    try {
+      await navigator.clipboard.writeText(cmd);
+      status.textContent = "Copied command";
+    } catch (_err) {
+      status.textContent = "Select and copy the command manually";
+    }
+  });
 }
 
 async function saveStationGps(stationId, payload) {
@@ -2079,7 +2334,23 @@ function ensureMap() {
   }).addTo(map);
   gpsLayer = L.layerGroup().addTo(map);
   stationLayer = L.layerGroup().addTo(map);
+  switchLayer = L.layerGroup().addTo(map);
   featureLayer = L.layerGroup().addTo(map);
+  const layerBindings = [
+    ["layer-stations", stationLayer],
+    ["layer-switches", switchLayer],
+    ["layer-features", featureLayer],
+    ["layer-gps", gpsLayer],
+  ];
+  layerBindings.forEach(([elId, layer]) => {
+    const cb = document.getElementById(elId);
+    if (!cb) return;
+    if (!cb.checked) map.removeLayer(layer);
+    cb.addEventListener("change", () => {
+      if (cb.checked) layer.addTo(map);
+      else map.removeLayer(layer);
+    });
+  });
   map.on("dragstart zoomstart", () => {
     mapUserMoved = true;
   });
@@ -2111,10 +2382,14 @@ function featureDivIcon(type) {
 
 async function refreshMapData({ focus = false } = {}) {
   if (!mapReady) return;
-  const [locData, featData] = await Promise.all([
+  const [locData, featData, swData] = await Promise.all([
     fetch("/api/locations?since_s=2592000&limit=5000").then((r) => r.json()),
     fetch("/api/map/features").then((r) => r.json()),
+    fetch("/api/switches").then((r) => r.json()).catch(() => ({ switches: cachedSwitches })),
   ]);
+  if (swData && Array.isArray(swData.switches)) {
+    cachedSwitches = swData.switches;
+  }
   gpsLayer.clearLayers();
   const points = (locData.points || [])
     .slice()
@@ -2144,6 +2419,8 @@ async function refreshMapData({ focus = false } = {}) {
   applySiteLocation(latest);
   renderStationMarkers(cachedStations || (cachedStatus && cachedStatus.stations) || []);
   renderStationList(cachedStations || (cachedStatus && cachedStatus.stations) || []);
+  renderSwitchMarkers(cachedSwitches);
+  renderMapSwitchList(cachedSwitches);
 
   featureLayer.clearLayers();
   featureMarkers.clear();
@@ -2289,6 +2566,397 @@ function bindMapForm() {
   });
 }
 
+/* -------- switches -------- */
+
+const SWITCH_DRIVER_LABELS = {
+  shelly_rpc: "Shelly (Gen2/3/4 RPC)",
+  tasmota: "Tasmota (HTTP)",
+  mock: "Mock (local test)",
+};
+
+function switchStateMeta(sw) {
+  if (!sw) return { label: "unknown", cls: "is-unknown", markerCls: "switch-marker-off" };
+  if (sw.driver !== "mock" && !sw.reachable && sw.last_checked_ts) {
+    return { label: "offline", cls: "is-offline", markerCls: "switch-marker-offline" };
+  }
+  if (sw.state === "on") {
+    return { label: "on", cls: "is-on", markerCls: "switch-marker-on" };
+  }
+  if (sw.state === "off") {
+    return { label: "off", cls: "is-off", markerCls: "switch-marker-off" };
+  }
+  return { label: "unknown", cls: "is-unknown", markerCls: "switch-marker-off" };
+}
+
+function formatSwitchChecked(ts) {
+  if (!ts) return "never";
+  try {
+    return new Date(Number(ts) * 1000).toLocaleTimeString();
+  } catch (_err) {
+    return "—";
+  }
+}
+
+function renderMapSwitchList(items) {
+  const list = document.getElementById("map-switch-list");
+  if (!list) return;
+  const rows = items || [];
+  list.innerHTML = rows.length
+    ? rows
+        .map((sw) => {
+          const meta = switchStateMeta(sw);
+          return `<button type="button" class="feature-item map-switch-item" data-switch="${sw.id}">
+            <span><span class="marker-chip">${MARKER_ICON.switch}</span>${escapeHtml(sw.name)}</span>
+            <span class="switch-badge ${meta.cls}">${escapeHtml(meta.label)}</span>
+          </button>`;
+        })
+        .join("")
+    : `<p class="muted">None yet.</p>`;
+  list.querySelectorAll(".map-switch-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.switch);
+      const sw = (cachedSwitches || []).find((x) => x.id === id);
+      if (!sw) return;
+      const ll = validLatLng(sw);
+      const cb = document.getElementById("layer-switches");
+      if (cb && !cb.checked && mapReady && switchLayer) {
+        cb.checked = true;
+        switchLayer.addTo(map);
+      }
+      if (mapReady && ll) {
+        map.panTo(ll);
+        const marker = switchMarkers.get(id);
+        if (marker) marker.openPopup();
+      } else {
+        activateTab("switches");
+        selectSwitchForEdit(sw);
+      }
+    });
+  });
+}
+
+function renderSwitchMarkers(items) {
+  if (!mapReady || !switchLayer) return;
+  switchLayer.clearLayers();
+  switchMarkers.clear();
+  (items || []).forEach((sw) => {
+    const ll = validLatLng(sw);
+    if (!ll) return;
+    const meta = switchStateMeta(sw);
+    const icon = L.divIcon({
+      className: `rmlab-marker ${meta.markerCls}`,
+      html: `<span class="marker-chip">${MARKER_ICON.switch}</span>`,
+      iconSize: [28, 28],
+      iconAnchor: [14, 14],
+    });
+    const marker = L.marker(ll, {
+      icon,
+      draggable: true,
+      title: sw.name,
+    });
+    const powerBit = sw.power_w != null && Number.isFinite(Number(sw.power_w))
+      ? ` &middot; ${Number(sw.power_w).toFixed(1)} W`
+      : "";
+    marker.bindPopup(
+      `<strong>${escapeHtml(sw.name)}</strong><br/>` +
+        `Switch (${escapeHtml(meta.label.toUpperCase())}${powerBit})<br/>` +
+        `${formatLocation(sw)}` +
+        (sw.description ? `<br/>${escapeHtml(sw.description)}` : "")
+    );
+    marker.on("dragend", async () => {
+      const next = marker.getLatLng();
+      try {
+        const res = await fetch(`/api/switches/${sw.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ latitude: next.lat, longitude: next.lng }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (data.switch) upsertCachedSwitch(data.switch);
+      } catch (err) {
+        marker.setLatLng(ll);
+        console.warn("switch GPS save failed", err);
+      }
+    });
+    marker.addTo(switchLayer);
+    switchMarkers.set(sw.id, marker);
+  });
+}
+
+function upsertCachedSwitch(sw) {
+  const idx = cachedSwitches.findIndex((x) => x.id === sw.id);
+  if (idx >= 0) cachedSwitches[idx] = sw;
+  else cachedSwitches.push(sw);
+  cachedSwitches.sort((a, b) => String(a.name).localeCompare(String(b.name)) || a.id - b.id);
+  renderSwitches();
+  renderSwitchMarkers(cachedSwitches);
+  renderMapSwitchList(cachedSwitches);
+}
+
+function renderSwitches() {
+  const root = document.getElementById("switch-list");
+  if (!root) return;
+  const rows = cachedSwitches || [];
+  if (!rows.length) {
+    root.innerHTML = `<p class="muted">No switches yet. Add one using the form (choose <em>Mock</em> to test without hardware).</p>`;
+    return;
+  }
+  root.innerHTML = rows
+    .map((sw) => {
+      const meta = switchStateMeta(sw);
+      const driverLabel = SWITCH_DRIVER_LABELS[sw.driver] || sw.driver;
+      const endpoint = sw.driver === "mock" ? "local" : escapeHtml(sw.host || "—");
+      const powerText = sw.power_w != null && Number.isFinite(Number(sw.power_w))
+        ? `${Number(sw.power_w).toFixed(1)} W`
+        : "—";
+      const isOn = sw.state === "on";
+      const locText = sw.map_visible ? formatLocation(sw) : "untagged";
+      const errRow = sw.last_error
+        ? `<div class="row"><span class="muted">Error</span><span class="bad tiny">${escapeHtml(sw.last_error)}</span></div>`
+        : "";
+      const descBit = sw.description
+        ? `<p class="muted tiny" style="margin:0.4rem 0 0">${escapeHtml(sw.description)}</p>`
+        : "";
+      return `<article class="card switch-card" data-switch-id="${sw.id}">
+        <div class="switch-card-head">
+          <h3>${MARKER_ICON.switch} ${escapeHtml(sw.name)}</h3>
+          <span class="switch-badge ${meta.cls}">${escapeHtml(meta.label)}</span>
+        </div>
+        <div class="row"><span class="muted">Driver</span><span>${escapeHtml(driverLabel)}</span></div>
+        <div class="row"><span class="muted">Host</span><span>${endpoint}</span></div>
+        <div class="row"><span class="muted">Channel</span><span>${Number(sw.channel || 0)}</span></div>
+        <div class="row"><span class="muted">Power</span><span>${powerText}</span></div>
+        <div class="row"><span class="muted">Location</span><span>${locText}</span></div>
+        <div class="row"><span class="muted">Checked</span><span>${escapeHtml(formatSwitchChecked(sw.last_checked_ts))}</span></div>
+        ${errRow}
+        ${descBit}
+        <div class="btn-row" style="margin-top:0.75rem">
+          <button type="button" class="sw-toggle ${isOn ? "switch-toggle-on" : ""}" data-id="${sw.id}" data-target="${isOn ? "off" : "on"}">${isOn ? "Turn off" : "Turn on"}</button>
+          <button type="button" class="ghost sw-refresh" data-id="${sw.id}">Poll</button>
+          <button type="button" class="ghost sw-edit" data-id="${sw.id}">Edit</button>
+          ${sw.map_visible ? `<button type="button" class="ghost sw-map" data-id="${sw.id}">Map</button>` : ""}
+        </div>
+      </article>`;
+    })
+    .join("");
+
+  root.querySelectorAll(".sw-toggle").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      toggleSwitchState(Number(btn.dataset.id), btn.dataset.target === "on", btn);
+    });
+  });
+  root.querySelectorAll(".sw-refresh").forEach((btn) => {
+    btn.addEventListener("click", () => refreshSingleSwitch(Number(btn.dataset.id), btn));
+  });
+  root.querySelectorAll(".sw-edit").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sw = cachedSwitches.find((x) => x.id === Number(btn.dataset.id));
+      if (sw) selectSwitchForEdit(sw);
+    });
+  });
+  root.querySelectorAll(".sw-map").forEach((btn) => {
+    btn.addEventListener("click", () => focusSwitchOnMap(Number(btn.dataset.id)));
+  });
+}
+
+async function loadSwitchesTab({ refresh = false } = {}) {
+  const meta = document.getElementById("switches-meta");
+  try {
+    const res = await fetch(refresh ? "/api/switches/refresh" : "/api/switches", {
+      method: refresh ? "POST" : "GET",
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    cachedSwitches = data.switches || [];
+    renderSwitches();
+    renderSwitchMarkers(cachedSwitches);
+    renderMapSwitchList(cachedSwitches);
+    if (meta) meta.textContent = `${cachedSwitches.length} configured`;
+  } catch (err) {
+    if (meta) meta.textContent = `Load failed: ${err.message}`;
+  }
+}
+
+async function refreshSingleSwitch(id, btn) {
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "…";
+  try {
+    const res = await fetch(`/api/switches/${id}/refresh`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    if (data.switch) upsertCachedSwitch(data.switch);
+  } catch (err) {
+    const meta = document.getElementById("switches-meta");
+    if (meta) meta.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function toggleSwitchState(id, targetOn, btn) {
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = targetOn ? "Turning on…" : "Turning off…";
+  const meta = document.getElementById("switches-meta");
+  try {
+    const res = await fetch(`/api/switches/${id}/state`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ on: targetOn }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (data.detail && data.detail.switch) upsertCachedSwitch(data.detail.switch);
+      const msg = (data.detail && data.detail.message) || data.detail || `HTTP ${res.status}`;
+      throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    }
+    if (data.switch) upsertCachedSwitch(data.switch);
+    if (meta) meta.textContent = "";
+  } catch (err) {
+    if (meta) meta.textContent = `Command failed: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+function focusSwitchOnMap(id) {
+  activateTab("map");
+  const cb = document.getElementById("layer-switches");
+  if (cb && !cb.checked && mapReady && switchLayer) {
+    cb.checked = true;
+    switchLayer.addTo(map);
+  }
+  setTimeout(() => {
+    const sw = cachedSwitches.find((x) => x.id === id);
+    const ll = sw && validLatLng(sw);
+    if (mapReady && ll) {
+      map.setView(ll, Math.max(map.getZoom(), 16), { animate: true });
+      const marker = switchMarkers.get(id);
+      if (marker) marker.openPopup();
+    }
+  }, 150);
+}
+
+function syncSwitchDriverFields() {
+  const driver = document.getElementById("switch-driver").value;
+  const hostInput = document.getElementById("switch-host");
+  if (driver === "mock") {
+    hostInput.required = false;
+    hostInput.placeholder = "not required for mock";
+  } else {
+    hostInput.required = true;
+    hostInput.placeholder = "192.168.1.50";
+  }
+}
+
+function selectSwitchForEdit(sw) {
+  document.getElementById("switch-form-title").textContent = "Edit switch";
+  document.getElementById("switch-id").value = String(sw.id);
+  document.getElementById("switch-name").value = sw.name || "";
+  document.getElementById("switch-driver").value = sw.driver || "shelly_rpc";
+  document.getElementById("switch-host").value = sw.host || "";
+  document.getElementById("switch-channel").value = String(sw.channel ?? 0);
+  document.getElementById("switch-lat").value = sw.latitude != null ? String(sw.latitude) : "";
+  document.getElementById("switch-lon").value = sw.longitude != null ? String(sw.longitude) : "";
+  document.getElementById("switch-desc").value = sw.description || "";
+  document.getElementById("switch-delete").hidden = false;
+  document.getElementById("switch-status").textContent = "";
+  syncSwitchDriverFields();
+}
+
+function clearSwitchForm() {
+  document.getElementById("switch-form").reset();
+  document.getElementById("switch-form-title").textContent = "Add switch";
+  document.getElementById("switch-id").value = "";
+  document.getElementById("switch-channel").value = "0";
+  document.getElementById("switch-delete").hidden = true;
+  document.getElementById("switch-status").textContent = "";
+  syncSwitchDriverFields();
+}
+
+function bindSwitchesUi() {
+  const form = document.getElementById("switch-form");
+  if (!form) return;
+  syncSwitchDriverFields();
+  document.getElementById("switch-driver").addEventListener("change", syncSwitchDriverFields);
+
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const status = document.getElementById("switch-status");
+    const id = document.getElementById("switch-id").value;
+    const latRaw = document.getElementById("switch-lat").value.trim();
+    const lonRaw = document.getElementById("switch-lon").value.trim();
+    if ((latRaw === "") !== (lonRaw === "")) {
+      status.textContent = "Enter both latitude and longitude, or leave both blank.";
+      return;
+    }
+    const payload = {
+      name: document.getElementById("switch-name").value.trim(),
+      driver: document.getElementById("switch-driver").value,
+      host: document.getElementById("switch-host").value.trim(),
+      channel: Number(document.getElementById("switch-channel").value || 0),
+      description: document.getElementById("switch-desc").value,
+    };
+    if (latRaw !== "" && lonRaw !== "") {
+      payload.latitude = Number(latRaw);
+      payload.longitude = Number(lonRaw);
+    } else if (id) {
+      payload.clear_location = true;
+    }
+    status.textContent = "Saving…";
+    try {
+      const res = await fetch(id ? `/api/switches/${id}` : "/api/switches", {
+        method: id ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (data.switch) upsertCachedSwitch(data.switch);
+      clearSwitchForm();
+      status.textContent = "Saved";
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  });
+
+  document.getElementById("switch-clear").addEventListener("click", clearSwitchForm);
+  document.getElementById("switch-delete").addEventListener("click", async () => {
+    const id = Number(document.getElementById("switch-id").value);
+    if (!id) return;
+    if (!confirm("Delete this switch?")) return;
+    const res = await fetch(`/api/switches/${id}`, { method: "DELETE" });
+    if (res.ok) {
+      cachedSwitches = cachedSwitches.filter((x) => x.id !== id);
+      clearSwitchForm();
+      renderSwitches();
+      renderSwitchMarkers(cachedSwitches);
+      renderMapSwitchList(cachedSwitches);
+    }
+  });
+  document.getElementById("switch-use-gps").addEventListener("click", async () => {
+    const status = document.getElementById("switch-status");
+    const data = await fetch("/api/locations?since_s=2592000&limit=10").then((r) => r.json());
+    const loc = data.latest;
+    if (!loc || !validLatLng(loc)) {
+      status.textContent = "No GPS fix available";
+      return;
+    }
+    document.getElementById("switch-lat").value = Number(loc.latitude).toFixed(6);
+    document.getElementById("switch-lon").value = Number(loc.longitude).toFixed(6);
+    status.textContent = "Filled from latest GPS";
+  });
+  document.getElementById("switches-refresh").addEventListener("click", async () => {
+    const meta = document.getElementById("switches-meta");
+    if (meta) meta.textContent = "Polling…";
+    await loadSwitchesTab({ refresh: true });
+  });
+}
+
 /* -------- config / alerts -------- */
 
 function renderAlerts(alerts) {
@@ -2399,10 +3067,13 @@ bindMapForm();
 bindPhotosUi();
 bindEventsUi();
 bindReportsUi();
+bindSwitchesUi();
+bindStationManageUi();
 loadSeriesTab();
 loadCameras();
 loadStatus();
 loadMotionConfig();
+loadSwitchesTab();
 setInterval(loadStatus, 5000);
 setInterval(() => {
   if (document.getElementById("tab-series").classList.contains("active")) {
@@ -2410,5 +3081,8 @@ setInterval(() => {
   }
   if (document.getElementById("tab-events").classList.contains("active")) {
     loadEventsTab();
+  }
+  if (document.getElementById("tab-switches").classList.contains("active")) {
+    loadSwitchesTab();
   }
 }, 15000);

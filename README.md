@@ -45,7 +45,8 @@ docker compose -f deploy/main/docker-compose.yml up -d
 - **Time series** — all metrics; single chart or configurable matrix of every series
 - **Hub** — this host, disk, and each attached Arducam
 - **Cameras** — one card per hub camera, plus edge motion windows
-- **Station 1 / Station 2** — field-station reachability, power, and temperature
+- **Switches** — local network relays/smart plugs (Shelly Gen2–4 RPC, Tasmota, mock) with live state and GPS location
+- **Station 1 / Station 2** — field-station reachability, power, and temperature; add/edit generic stations (e.g. Raspberry Pi) via **+ Station** or **Alerts & config → Stations**, using `services/station_agent/agent.py` or `scripts/deploy-station.sh`
 - **Map & GPS** — OpenStreetMap centered on LoRa gateway GPS when available; map features
 - **Alerts & config** — voltage threshold, notifications stub, motion window
 
@@ -73,6 +74,7 @@ See [docs/lora-e5.md](docs/lora-e5.md) for the full develop / flash / payload / 
 - `services/core` — FastAPI API, telemetry store, ChirpStack ingest, dashboard static files
 - `services/jetson_agent` — Nano agent (voltage, thermal, motion, LoRa-E5 USB, hub discover)
 - `services/tk1_agent` — TK1 motion / thermal / supply agent (Python 2.7)
+- `services/station_agent` — zero-dependency Python 3 heartbeat agent and systemd unit for generic stations
 - `firmware/lora-e5-gas` — PlatformIO sketch for the ADS1115 + MQ array
 - `web/public` — dashboard
 - `deploy/main` — Docker Compose (Mosquitto, ChirpStack, Postgres, Redis)

@@ -1,0 +1,16 @@
+[Unit]
+Description=Remote Monitor Lab station agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/rmlab/station.env
+ExecStart=/usr/bin/python3 /opt/rmlab/station_agent.py
+Restart=always
+RestartSec=5
+User=nobody
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
+import re
+import secrets
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 log = logging.getLogger("rmlab.stations")
 
 # All stations share one map glyph (dish / station).
 STATION_MARKER_TYPE = "station"
+AGENT_TYPES = ("generic", "jetson", "tk1")
+LOCATION_MODES = ("fixed", "gateway_gps", "agent_gps")
+DEFAULT_HEARTBEAT_STALE_S = 60.0
 
 PLATFORM_LABELS = {
     "jetson-nano": "Jetson Nano",
@@ -18,6 +26,37 @@ PLATFORM_LABELS = {
     "raspberry-pi": "Raspberry Pi",
     "generic": "Edge device",
 }
+
+
+def slugify_station_id(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "-", str(raw or "").strip().lower()).strip("-_")
+    return slug[:40]
+
+
+def generate_station_token() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def hash_station_token(token: str) -> str:
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+
+def verify_station_token(token: str | None, token_hash: str | None) -> bool:
+    if not token_hash:
+        return True
+    if not token:
+        return False
+    return hmac.compare_digest(hash_station_token(token), str(token_hash))
+
+
+def setup_command(hub_url: str, station_id: str, token: str | None = None) -> str:
+    base = str(hub_url).rstrip("/")
+    tok_part = f" RMLAB_STATION_TOKEN='{token}'" if token else ""
+    return (
+        f"curl -fsSL '{base}/api/station-agent/agent.py' -o /tmp/rmlab-agent.py && "
+        f"RMLAB_HUB_URL='{base}' RMLAB_STATION_ID='{station_id}'{tok_part} "
+        f"python3 /tmp/rmlab-agent.py"
+    )
 
 
 def default_stations_path(root: Path) -> Path:
@@ -133,12 +172,15 @@ def build_stations(
     telemetry_latest: dict,
     gateway_fix: dict | None,
     overrides: dict[str, dict] | None = None,
+    latest_fn: Callable[[str], dict | None] | None = None,
+    stale_s: float = DEFAULT_HEARTBEAT_STALE_S,
 ) -> list[dict]:
-    """Merge static station defs with live agent health + GPS tags."""
+    """Merge station defs with live agent health + GPS tags."""
     overrides = overrides or {}
     jetson = jetson or {}
     tk1 = tk1 or {}
     jetson_body = jetson.get("body") if isinstance(jetson.get("body"), dict) else {}
+    now = time.time()
     stations = []
     for defn in defs:
         agent = defn.get("agent")
@@ -171,7 +213,33 @@ def build_stations(
                 "error": tk1.get("error"),
             }
         else:
-            health = {"ok": False, "error": "agent not connected"}
+            last_seen = defn.get("last_seen_ts")
+            lh = defn.get("last_health") if isinstance(defn.get("last_health"), dict) else {}
+            age_s = (now - float(last_seen)) if last_seen is not None else None
+            is_ok = age_s is not None and age_s <= stale_s
+            err = ""
+            if last_seen is None:
+                err = "awaiting heartbeat"
+            elif not is_ok:
+                err = f"stale heartbeat ({int(age_s)}s ago)"
+            ip = lh.get("ip")
+            health = {
+                "ok": is_ok,
+                "hostname": lh.get("hostname"),
+                "ip": ip,
+                "url": f"http://{ip}" if ip else None,
+                "uptime_s": lh.get("uptime_s"),
+                "disk": lh.get("disk"),
+                "thermal": lh.get("thermal"),
+                "voltage": lh.get("voltage"),
+                "supply": lh.get("supply"),
+                "load_avg": lh.get("load_avg"),
+                "mem": lh.get("mem"),
+                "last_seen_ts": last_seen,
+                "age_s": round(age_s, 1) if age_s is not None else None,
+                "hub": {"note": f"push heartbeat ({int(age_s)}s ago)" if age_s is not None else "push agent"},
+                "error": err or None,
+            }
 
         prefix = defn["metric_prefix"]
         metrics = _metric_map(prefix, defn.get("capabilities") or [])
@@ -180,15 +248,17 @@ def build_stations(
             if not metric:
                 latest[key] = None
                 continue
-            latest[key] = telemetry_latest.get(metric.replace(".", "_")) or telemetry_latest.get(
-                metric
-            )
+            val = telemetry_latest.get(metric.replace(".", "_")) or telemetry_latest.get(metric)
+            if val is None and latest_fn is not None:
+                val = latest_fn(metric)
+            latest[key] = val
 
         location = _resolve_location(defn, gateway_fix, overrides.get(defn["id"]))
         marker_type = STATION_MARKER_TYPE
+        clean_defn = {k: v for k, v in defn.items() if k != "last_health"}
         stations.append(
             {
-                **defn,
+                **clean_defn,
                 "platform_label": PLATFORM_LABELS.get(defn["platform"], defn["platform"]),
                 "ok": bool(health.get("ok")),
                 "health": health,

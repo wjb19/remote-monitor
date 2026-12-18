@@ -1029,4 +1029,29 @@ a.button-link:hover {
   white-space: pre-wrap;
   word-break: break-all;
   color: var(--ink);
+  max-height: 16rem;
+  overflow-y: auto;
+}
+
+.provision-box label {
+  display: block;
+  margin-bottom: 0.45rem;
+}
+
+.provision-box .check-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.82rem;
+}
+
+.provision-box .check-row input {
+  width: auto;
+  margin: 0;
+}
+
+.device-list {
+  margin: 0;
+  padding-left: 1rem;
+  font-size: 0.82rem;
 }

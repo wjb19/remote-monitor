@@ -323,8 +323,8 @@
 
     <section id="tab-lora" class="tab-panel" role="tabpanel" hidden>
       <div class="panel-head">
-        <h2>LoRa gateway</h2>
-        <p class="muted">USB bring-up for the LoRa-E5 edge node now; radio uplinks through the Waveshare SX1302 once the air link is joined.</p>
+        <h2>LoRa gateways</h2>
+        <p class="muted">Gateways are discovered automatically from ChirpStack UDP :1700 traffic and from station agents reporting LoRa HATs, USB concentrators, or packet forwarders.</p>
       </div>
       <div id="lora-cards" class="cards"><p class="loading">Loading…</p></div>
       <div class="chart-caption" style="margin-top:1.25rem">
@@ -514,12 +514,37 @@
             <p class="muted tiny" id="sm-status"></p>
           </form>
           <div id="station-setup-box" class="setup-box" hidden>
-            <p class="tiny" style="margin:0 0 0.35rem"><strong>Agent setup (token shown once):</strong></p>
-            <pre id="station-setup-cmd" class="code-block"></pre>
-            <div class="btn-row">
-              <button type="button" id="station-setup-copy" class="ghost">Copy command</button>
+            <div id="station-provision-wrap" class="provision-box">
+              <p class="tiny" style="margin:0 0 0.35rem"><strong>Provision over SSH (from hub):</strong></p>
+              <label>SSH target
+                <input id="sp-target" placeholder="pi@192.168.1.42" autocomplete="off" />
+              </label>
+              <label>SSH password (optional, one-time)
+                <input id="sp-password" type="password" placeholder="only needed to install SSH key" autocomplete="new-password" />
+              </label>
+              <label class="check-row">
+                <input id="sp-copy-key" type="checkbox" checked />
+                <span>Install hub SSH key for passwordless SSH</span>
+              </label>
+              <div class="btn-row">
+                <button type="button" id="sp-run">Provision over SSH</button>
+              </div>
+              <p class="muted tiny" id="sp-hint" style="margin:0.35rem 0 0"></p>
+              <p class="muted tiny" id="sp-status" style="margin:0.25rem 0 0"></p>
+              <pre id="sp-output" class="code-block" hidden></pre>
             </div>
-            <p class="muted tiny" id="station-deploy-hint" style="margin:0.4rem 0 0"></p>
+            <div id="station-commands-wrap" hidden>
+              <p class="tiny" style="margin:0.75rem 0 0.35rem"><strong>One-shot install (run on device — installs service + SSH key; token shown once):</strong></p>
+              <pre id="station-install-cmd" class="code-block"></pre>
+              <div class="btn-row">
+                <button type="button" id="station-install-copy" class="ghost">Copy install command</button>
+              </div>
+              <p class="tiny" style="margin:0.75rem 0 0.35rem"><strong>Quick test (foreground, no install):</strong></p>
+              <pre id="station-setup-cmd" class="code-block"></pre>
+              <div class="btn-row">
+                <button type="button" id="station-setup-copy" class="ghost">Copy test command</button>
+              </div>
+            </div>
           </div>
         </aside>
       </div>

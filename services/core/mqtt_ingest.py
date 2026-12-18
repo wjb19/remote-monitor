@@ -12,8 +12,8 @@ log = logging.getLogger("rmlab.mqtt")
 
 TOPICS = (
     "application/+/device/+/event/up",
-    "us915_0/gateway/+/event/up",
-    "us915_0/gateway/+/event/stats",
+    "+/gateway/+/event/up",
+    "+/gateway/+/event/stats",
 )
 
 

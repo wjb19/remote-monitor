@@ -202,6 +202,55 @@ class TelemetryStore:
                         slot["tags"] = tags
         return list(found.values())
 
+    def latest_per_gateway(self, scan: int = 400, online_s: float = 180.0) -> list[dict]:
+        """Group recent gateway.* MQTT telemetry by tags.gateway_id."""
+        metrics = ("gateway.rx", "gateway.rssi", "gateway.rx_total", "gateway.stats")
+        found: dict[str, dict] = {}
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            for metric in metrics:
+                rows = conn.execute(
+                    "SELECT ts, value, tags FROM points WHERE metric=? ORDER BY ts DESC LIMIT ?",
+                    (metric, scan),
+                ).fetchall()
+                for row in rows:
+                    tags = json.loads(row["tags"] or "{}")
+                    gw_id = str(tags.get("gateway_id") or "").strip().lower()
+                    if not gw_id:
+                        continue
+                    slot = found.setdefault(
+                        gw_id,
+                        {
+                            "gateway_id": gw_id,
+                            "last_seen_ts": None,
+                            "last_rx_ts": None,
+                            "rssi": None,
+                            "rx_total": None,
+                            "location": None,
+                        },
+                    )
+                    ts = float(row["ts"])
+                    if slot["last_seen_ts"] is None or ts > slot["last_seen_ts"]:
+                        slot["last_seen_ts"] = ts
+                    if metric == "gateway.rx" and slot["last_rx_ts"] is None:
+                        slot["last_rx_ts"] = ts
+                    elif metric == "gateway.rssi" and slot["rssi"] is None:
+                        slot["rssi"] = float(row["value"])
+                    elif metric == "gateway.rx_total" and slot["rx_total"] is None:
+                        slot["rx_total"] = float(row["value"])
+                    loc = tags.get("location")
+                    if isinstance(loc, dict) and slot["location"] is None:
+                        if loc.get("source") in (gw_id, "gateway", None):
+                            slot["location"] = loc
+        out = []
+        for slot in found.values():
+            age = (now - slot["last_seen_ts"]) if slot["last_seen_ts"] is not None else None
+            slot["age_s"] = round(age, 1) if age is not None else None
+            slot["online"] = age is not None and age <= online_s
+            out.append(slot)
+        out.sort(key=lambda g: g["last_seen_ts"] or 0.0, reverse=True)
+        return out
+
     def latest(self, metric: str) -> dict | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(

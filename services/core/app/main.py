@@ -44,10 +44,16 @@ from core.stations import (  # noqa: E402
     default_stations_path,
     generate_station_token,
     hash_station_token,
+    install_command,
     load_station_defs,
     setup_command,
     slugify_station_id,
     verify_station_token,
+)
+from core.station_provision import (  # noqa: E402
+    ProvisionError,
+    ensure_hub_ssh_pubkey,
+    provision_station,
 )
 from core.switches import DRIVER_LABELS, SUPPORTED_DRIVERS, SwitchController  # noqa: E402
 from core.telemetry_store import TelemetryStore  # noqa: E402
@@ -74,7 +80,10 @@ STARTED = time.time()
 WEB = ROOT / "web" / "public"
 EDGE_DIR = settings.data_root / "edge_events"
 EDGE_DIR.mkdir(parents=True, exist_ok=True)
-STATION_AGENT_FILE = ROOT / "services" / "station_agent" / "agent.py"
+STATION_AGENT_DIR = ROOT / "services" / "station_agent"
+STATION_AGENT_FILE = STATION_AGENT_DIR / "agent.py"
+STATION_AGENT_SERVICE = STATION_AGENT_DIR / "rmlab-station.service"
+STATION_AGENT_INSTALL = STATION_AGENT_DIR / "install.sh"
 telemetry.seed_stations_if_empty(load_station_defs(default_stations_path(ROOT)))
 
 
@@ -98,6 +107,163 @@ def _build_all_stations(
         overrides=telemetry.get_station_overrides(),
         latest_fn=telemetry.latest,
     )
+
+
+def _gateway_bridge_info() -> dict:
+    host = advertise_host()
+    cs_url = str(settings.chirpstack_url or f"http://{host}:8081")
+    cs_url = cs_url.replace("://127.0.0.1", f"://{host}").replace("://localhost", f"://{host}")
+    return {
+        "host": host,
+        "port": 1700,
+        "region": settings.region,
+        "chirpstack_url": cs_url,
+    }
+
+
+def _build_gateways(
+    *,
+    stations: list[dict],
+    mqtt_gateways: list[dict],
+    jetson_body: dict,
+    gateway_fix: dict | None,
+) -> list[dict]:
+    """Merge LoRa gateways seen via MQTT/ChirpStack with hardware reported by stations."""
+    by_eui: dict[str, dict] = {}
+    out: list[dict] = []
+
+    for mg in mqtt_gateways:
+        eui = str(mg.get("gateway_id") or "").strip().lower()
+        if not eui:
+            continue
+        entry = {
+            "id": eui,
+            "gateway_id": eui,
+            "label": f"Gateway {eui[-6:]}",
+            "station_id": None,
+            "station_label": None,
+            "source": "mqtt",
+            "hardware": "ChirpStack / UDP :1700",
+            "state": "online" if mg.get("online") else "offline",
+            "ok": bool(mg.get("online")),
+            "last_seen_ts": mg.get("last_seen_ts"),
+            "last_rx_ts": mg.get("last_rx_ts"),
+            "age_s": mg.get("age_s"),
+            "rssi": mg.get("rssi"),
+            "rx_total": mg.get("rx_total"),
+            "location": mg.get("location"),
+            "services": [],
+            "modules": [],
+            "server_address": None,
+        }
+        by_eui[eui] = entry
+        out.append(entry)
+
+    # Link Jetson SX1302 gateway when present.
+    sx = jetson_body.get("sx1302") if isinstance(jetson_body, dict) else None
+    jetson_station = next((s for s in stations if s.get("agent") == "jetson"), None)
+    if sx is not None or jetson_station is not None:
+        sx_eui = str((sx or {}).get("gateway_id") or "").strip().lower() or None
+        target = by_eui.get(sx_eui) if sx_eui else None
+        if target is None and len(out) == 1 and out[0]["station_id"] is None and sx and sx.get("ok"):
+            # Only one MQTT gateway and Jetson SX1302 is up -> link them.
+            target = out[0]
+        if target is None:
+            target = {
+                "id": sx_eui or "jetson-sx1302",
+                "gateway_id": sx_eui,
+                "label": "Waveshare SX1302",
+                "station_id": None,
+                "station_label": None,
+                "source": "jetson",
+                "hardware": "Waveshare SX1302",
+                "state": "online" if (sx and sx.get("ok")) else "offline",
+                "ok": bool(sx and sx.get("ok")),
+                "last_seen_ts": None,
+                "last_rx_ts": None,
+                "age_s": None,
+                "rssi": None,
+                "rx_total": None,
+                "location": gateway_fix,
+                "services": [],
+                "modules": [],
+                "server_address": None,
+            }
+            out.append(target)
+        else:
+            target["hardware"] = "Waveshare SX1302"
+            if sx and sx.get("chip_version"):
+                target["chip_version"] = sx.get("chip_version")
+        if sx:
+            target["note"] = sx.get("note")
+            target["chip_version"] = sx.get("chip_version")
+        if jetson_station:
+            target["station_id"] = jetson_station["id"]
+            target["station_label"] = jetson_station.get("label") or jetson_station["id"]
+            if target["location"] is None:
+                target["location"] = jetson_station.get("location") or gateway_fix
+
+    # Merge LoRa hardware / packet forwarders reported by generic stations.
+    for st in stations:
+        if st.get("agent") != "generic":
+            continue
+        health = st.get("health") if isinstance(st.get("health"), dict) else {}
+        devs = health.get("devices") if isinstance(health.get("devices"), dict) else {}
+        lora = devs.get("lora") if isinstance(devs.get("lora"), dict) else None
+        if not lora:
+            continue
+        services = lora.get("services") or []
+        modules = lora.get("modules") or []
+        eui = str(lora.get("gateway_id") or "").strip().lower() or None
+        if not services and not modules and not eui:
+            continue
+        active_svc = next((s for s in services if s.get("active")), None)
+        target = by_eui.get(eui) if eui else None
+        if target is None:
+            hw_parts = []
+            if active_svc:
+                hw_parts.append(f"{active_svc['name']} (active)")
+            elif services:
+                hw_parts.append(f"{services[0]['name']} ({services[0].get('state') or 'stopped'})")
+            for m in modules:
+                if m.get("name"):
+                    hw_parts.append(m["name"])
+            state = "configured" if active_svc else "detected"
+            target = {
+                "id": eui or f"station-{st['id']}-lora",
+                "gateway_id": eui,
+                "label": f"{st.get('label') or st['id']} LoRa",
+                "station_id": st["id"],
+                "station_label": st.get("label") or st["id"],
+                "source": "station",
+                "hardware": ", ".join(hw_parts) or "LoRa module",
+                "state": state,
+                "ok": bool(active_svc and st.get("ok")),
+                "last_seen_ts": health.get("last_seen_ts"),
+                "last_rx_ts": None,
+                "age_s": health.get("age_s"),
+                "rssi": None,
+                "rx_total": None,
+                "location": st.get("location"),
+                "services": services,
+                "modules": modules,
+                "server_address": lora.get("server_address"),
+            }
+            if eui:
+                by_eui[eui] = target
+            out.append(target)
+        else:
+            target["station_id"] = st["id"]
+            target["station_label"] = st.get("label") or st["id"]
+            target["services"] = services
+            target["modules"] = modules
+            target["server_address"] = lora.get("server_address") or target.get("server_address")
+            if target["location"] is None:
+                target["location"] = st.get("location")
+            if active_svc and target["hardware"] == "ChirpStack / UDP :1700":
+                target["hardware"] = f"{active_svc['name']} (active)"
+
+    return out
 
 
 def advertise_host() -> str:
@@ -297,7 +463,15 @@ class StationHeartbeat(BaseModel):
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
     altitude_m: float | None = None
+    devices: dict | None = None
     points: list[dict] | None = None
+
+
+class StationProvision(BaseModel):
+    target: str = Field(min_length=3, max_length=320)
+    password: str | None = Field(default=None, max_length=256)
+    copy_ssh_key: bool = True
+    token: str | None = Field(default=None, max_length=256)
 
 
 class SwitchCreate(BaseModel):
@@ -470,6 +644,13 @@ async def status() -> dict:
         telemetry_latest=telemetry_blob,
         gateway_fix=telemetry_blob.get("location"),
     )
+    jetson_body = jetson_payload.get("body") if isinstance(jetson_payload.get("body"), dict) else {}
+    gateways = _build_gateways(
+        stations=stations,
+        mqtt_gateways=telemetry.latest_per_gateway(),
+        jetson_body=jetson_body,
+        gateway_fix=telemetry_blob.get("location"),
+    )
     return {
         "main": {
             "ok": True,
@@ -481,6 +662,8 @@ async def status() -> dict:
             "disk": hub_disk(),
         },
         "stations": stations,
+        "gateways": gateways,
+        "gateway_bridge": _gateway_bridge_info(),
         "jetson": jetson_payload,
         "tk1": tk1_payload,
         "chirpstack": {
@@ -561,6 +744,30 @@ async def api_map_features() -> dict:
     }
 
 
+@app.get("/api/gateways")
+async def api_gateways() -> dict:
+    jetson_health = await _probe(f"{locator.url.rstrip('/')}/health")
+    jetson_payload = {"url": locator.url, "ssh": locator.ssh, **jetson_health}
+    jetson_body = jetson_payload.get("body") if isinstance(jetson_payload.get("body"), dict) else {}
+    tk1_payload = jetson_body.get("tk1") or {"ok": False}
+    location = telemetry.latest_location()
+    stations = _build_all_stations(
+        jetson=jetson_payload,
+        tk1=tk1_payload,
+        telemetry_latest={},
+        gateway_fix=location,
+    )
+    return {
+        "gateways": _build_gateways(
+            stations=stations,
+            mqtt_gateways=telemetry.latest_per_gateway(),
+            jetson_body=jetson_body,
+            gateway_fix=location,
+        ),
+        "gateway_bridge": _gateway_bridge_info(),
+    }
+
+
 @app.get("/api/stations")
 async def api_stations() -> dict:
     jetson_health = await _probe(f"{locator.url.rstrip('/')}/health")
@@ -605,6 +812,35 @@ async def api_station_agent_script() -> PlainTextResponse:
         STATION_AGENT_FILE.read_text(encoding="utf-8"),
         media_type="text/x-python",
     )
+
+
+@app.get("/api/station-agent/service", response_class=PlainTextResponse)
+async def api_station_agent_service() -> PlainTextResponse:
+    if not STATION_AGENT_SERVICE.is_file():
+        raise HTTPException(404, "station agent systemd unit not found")
+    return PlainTextResponse(
+        STATION_AGENT_SERVICE.read_text(encoding="utf-8"),
+        media_type="text/plain",
+    )
+
+
+@app.get("/api/station-agent/install.sh", response_class=PlainTextResponse)
+async def api_station_agent_install() -> PlainTextResponse:
+    if not STATION_AGENT_INSTALL.is_file():
+        raise HTTPException(404, "station agent installer not found")
+    return PlainTextResponse(
+        STATION_AGENT_INSTALL.read_text(encoding="utf-8"),
+        media_type="text/x-shellscript",
+    )
+
+
+@app.get("/api/station-agent/ssh-key.pub", response_class=PlainTextResponse)
+async def api_station_agent_ssh_pubkey() -> PlainTextResponse:
+    try:
+        _, pubkey = ensure_hub_ssh_pubkey()
+    except ProvisionError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    return PlainTextResponse(pubkey + "\n", media_type="text/plain")
 
 
 def _next_station_id(existing: set[str], raw: str | None, label: str) -> str:
@@ -656,8 +892,10 @@ async def api_stations_create(body: StationCreate) -> dict:
     )
     resp: dict[str, Any] = {"ok": True, "station": created}
     if token:
+        hub = _hub_base_url()
         resp["token"] = token
-        resp["setup_command"] = setup_command(_hub_base_url(), sid, token)
+        resp["setup_command"] = setup_command(hub, sid, token)
+        resp["install_command"] = install_command(hub, sid, token)
     return resp
 
 
@@ -701,12 +939,70 @@ async def api_stations_rotate_token(station_id: str) -> dict:
         raise HTTPException(404, "station not found")
     token = generate_station_token()
     telemetry.set_station_token_hash(station_id, hash_station_token(token))
+    hub = _hub_base_url()
     return {
         "ok": True,
         "station_id": current["id"],
         "token": token,
-        "setup_command": setup_command(_hub_base_url(), current["id"], token),
+        "setup_command": setup_command(hub, current["id"], token),
+        "install_command": install_command(hub, current["id"], token),
     }
+
+
+@app.post("/api/stations/{station_id}/provision")
+async def api_stations_provision(station_id: str, body: StationProvision) -> dict:
+    current = telemetry.get_station(station_id)
+    if not current:
+        raise HTTPException(404, "station not found")
+    if current.get("agent") != "generic":
+        raise HTTPException(400, "remote provisioning is only supported for generic stations")
+
+    hub = _hub_base_url()
+    token = (body.token or "").strip()
+    token_hash = telemetry.get_station_token_hash(station_id)
+    token_rotated = False
+    if token and token_hash and verify_station_token(token, token_hash):
+        pass
+    elif token and not token_hash:
+        telemetry.set_station_token_hash(station_id, hash_station_token(token))
+        token_rotated = True
+    else:
+        token = generate_station_token()
+        telemetry.set_station_token_hash(station_id, hash_station_token(token))
+        token_rotated = True
+
+    try:
+        result = await asyncio.to_thread(
+            provision_station,
+            root=ROOT,
+            target=body.target,
+            station_id=current["id"],
+            hub_url=hub,
+            token=token,
+            password=body.password,
+            copy_ssh_key=body.copy_ssh_key,
+        )
+    except ProvisionError as exc:
+        if token_rotated and token_hash:
+            telemetry.set_station_token_hash(station_id, token_hash)
+        detail = str(exc)
+        if exc.output:
+            detail = f"{detail}\n\n{exc.output}"
+        raise HTTPException(exc.status_code, detail) from exc
+
+    resp: dict[str, Any] = {
+        "ok": True,
+        "station_id": current["id"],
+        "target": result["target"],
+        "ssh_key_installed": result["ssh_key_installed"],
+        "token_rotated": token_rotated,
+        "output": result["output"],
+    }
+    if token_rotated:
+        resp["token"] = token
+        resp["setup_command"] = setup_command(hub, current["id"], token)
+        resp["install_command"] = install_command(hub, current["id"], token)
+    return resp
 
 
 @app.post("/api/stations/{station_id}/heartbeat")
@@ -729,6 +1025,8 @@ async def api_stations_heartbeat(
 
     now = float(body.ts or time.time())
     client_ip = request.client.host if request.client else None
+    prev_health = station.get("last_health") if isinstance(station.get("last_health"), dict) else {}
+    devices = body.devices if body.devices is not None else prev_health.get("devices")
     health = {
         "hostname": body.hostname,
         "ip": client_ip,
@@ -739,6 +1037,7 @@ async def api_stations_heartbeat(
         "thermal": body.thermal,
         "voltage": body.voltage,
         "supply": body.supply,
+        "devices": devices,
     }
     telemetry.record_station_heartbeat(station_id, health, seen_ts=now)
 

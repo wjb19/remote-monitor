@@ -59,6 +59,16 @@ def setup_command(hub_url: str, station_id: str, token: str | None = None) -> st
     )
 
 
+def install_command(hub_url: str, station_id: str, token: str | None = None) -> str:
+    base = str(hub_url).rstrip("/")
+    tok_part = f" RMLAB_STATION_TOKEN='{token}'" if token else ""
+    return (
+        f"curl -fsSL '{base}/api/station-agent/install.sh' | "
+        f"sudo RMLAB_HUB_URL='{base}' RMLAB_STATION_ID='{station_id}'{tok_part} "
+        f"RMLAB_SSH_USER=\"$USER\" bash"
+    )
+
+
 def default_stations_path(root: Path) -> Path:
     return root / "configs" / "stations.json"
 
@@ -235,6 +245,7 @@ def build_stations(
                 "supply": lh.get("supply"),
                 "load_avg": lh.get("load_avg"),
                 "mem": lh.get("mem"),
+                "devices": lh.get("devices"),
                 "last_seen_ts": last_seen,
                 "age_s": round(age_s, 1) if age_s is not None else None,
                 "hub": {"note": f"push heartbeat ({int(age_s)}s ago)" if age_s is not None else "push agent"},

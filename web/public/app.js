@@ -1495,25 +1495,56 @@ function renderLora(status) {
       ])
     );
   }
-  cards.push(
-    card("Waveshare SX1302", [
-      [
-        "Concentrator",
-        sx && sx.ok
-          ? `<span class="ok">${escapeHtml(sx.chip_version || "up")}</span>`
-          : `<span class="bad">${escapeHtml((sx && sx.note) || "not probed")}</span>`,
-      ],
-      [
+  const gateways = (status && status.gateways) || [];
+  const bridge = (status && status.gateway_bridge) || {};
+  const bridgeHost = bridge.host || (status && status.main && status.main.advertise_host) || window.location.hostname;
+  const bridgePort = bridge.port || 1700;
+  const bridgeRegion = bridge.region || (status && status.main && status.main.region) || "US915";
+  const csUrl = bridge.chirpstack_url || `http://${bridgeHost}:8081`;
+
+  if (gateways.length) {
+    for (const gw of gateways) {
+      const stateCls = gw.state === "online" ? "ok" : gw.state === "configured" || gw.state === "detected" ? "warn" : "bad";
+      const stateLabel = gw.state === "online" ? "online" : gw.state === "configured" ? "service up (no MQTT yet)" : gw.state === "detected" ? "hardware detected" : (gw.note || "offline");
+      const rows = [
+        ["State", `<span class="${stateCls}">${escapeHtml(stateLabel)}</span>`],
+        ["Station", gw.station_label ? escapeHtml(gw.station_label) : '<span class="muted">external / UDP :1700</span>'],
+        ["Hardware", escapeHtml(gw.hardware || "—")],
+      ];
+      if (gw.gateway_id) rows.push(["Gateway EUI", `<code>${escapeHtml(gw.gateway_id)}</code>`]);
+      if (gw.chip_version) rows.push(["Chip", escapeHtml(gw.chip_version)]);
+      if (gw.server_address && gw.server_address !== bridgeHost && gw.server_address !== "127.0.0.1") {
+        rows.push(["Forwarding to", `<span class="warn">${escapeHtml(gw.server_address)}</span> <span class="muted tiny">(hub is ${escapeHtml(bridgeHost)})</span>`]);
+      } else if (gw.server_address) {
+        rows.push(["Forwarding to", escapeHtml(gw.server_address)]);
+      }
+      rows.push([
         "Last RX",
-        gatewayRx
-          ? new Date(gatewayRx.ts * 1000).toLocaleString()
-          : '<span class="muted">none yet</span>',
-      ],
-      [
-        "RSSI",
-        tel.gateway_rssi ? `${tel.gateway_rssi.value.toFixed(0)} dBm` : "—",
-      ],
-      ["GPS", formatLocation(tel.location)],
+        gw.last_rx_ts
+          ? new Date(gw.last_rx_ts * 1000).toLocaleString()
+          : gw.last_seen_ts && gw.source === "mqtt"
+            ? `${new Date(gw.last_seen_ts * 1000).toLocaleString()} (stats)`
+            : '<span class="muted">none yet</span>',
+      ]);
+      if (gw.rssi != null) rows.push(["RSSI", `${Number(gw.rssi).toFixed(0)} dBm`]);
+      if (gw.rx_total != null) rows.push(["RX total", String(Math.round(gw.rx_total))]);
+      rows.push(["GPS", formatLocation(gw.location)]);
+      cards.push(card(gw.label || gw.gateway_id || "LoRa gateway", rows));
+    }
+  } else {
+    cards.push(
+      card("LoRa gateways", [
+        ["State", '<span class="muted">none detected yet</span>'],
+        ["Last RX", gatewayRx ? new Date(gatewayRx.ts * 1000).toLocaleString() : '<span class="muted">none yet</span>'],
+      ])
+    );
+  }
+  cards.push(
+    card("Add a gateway", [
+      ["UDP server", `<code>${escapeHtml(bridgeHost)}:${escapeHtml(String(bridgePort))}</code>`],
+      ["Region", escapeHtml(String(bridgeRegion).toUpperCase())],
+      ["ChirpStack", `<a href="${escapeHtml(csUrl)}" target="_blank" rel="noopener">${escapeHtml(csUrl)}</a>`],
+      ["How", '<span class="muted tiny">Point any Semtech UDP forwarder or Concentratord at this host:port and register its EUI in ChirpStack. Stations running the agent report LoRa HATs and forwarders automatically.</span>'],
     ])
   );
   cardsRoot.innerHTML = cards.join("");
@@ -1793,6 +1824,47 @@ function renderStationPanel(stationId, status) {
       ])
     );
   }
+  const devs = health.devices;
+  if (devs || station.agent === "generic") {
+    const fmtList = (arr, fn) => {
+      if (!Array.isArray(arr) || !arr.length) return '<span class="muted">none</span>';
+      return `<ul class="device-list">${arr.map((it) => `<li>${fn(it)}</li>`).join("")}</ul>`;
+    };
+    if (devs) {
+      cards.push(
+        card("Devices", [
+          ["Cameras", fmtList(devs.cameras, (c) => `<code>${escapeHtml(c.path || "")}</code> ${escapeHtml(c.name || "")}`)],
+          ["Serial", fmtList(devs.serial, (s) => `<code>${escapeHtml(s.path || "")}</code>${s.by_id ? ` <span class="muted tiny">${escapeHtml(s.by_id)}</span>` : ""}`)],
+          ["I2C", fmtList(devs.i2c, (b) => `<code>${escapeHtml(b.path || "")}</code> ${escapeHtml(b.name || "")}`)],
+          ["GPS", fmtList(devs.gps, (g) => `<code>${escapeHtml(g.path || "")}</code>${g.name ? ` ${escapeHtml(g.name)}` : ""}`)],
+          ...(() => {
+            const lora = devs.lora;
+            if (!lora) return [];
+            const items = [];
+            if (lora.gateway_id) items.push(`EUI <code>${escapeHtml(lora.gateway_id)}</code>`);
+            for (const s of (lora.services || [])) {
+              items.push(`<code>${escapeHtml(s.name)}</code> (${escapeHtml(s.state || "unknown")})`);
+            }
+            for (const m of (lora.modules || [])) {
+              items.push(escapeHtml(m.name || m.path || m.vid_pid || "module"));
+            }
+            if (!items.length && Array.isArray(lora.spidev) && lora.spidev.length) {
+              items.push(`<span class="muted">SPI buses: ${lora.spidev.map((p) => `<code>${escapeHtml(p)}</code>`).join(", ")}</span>`);
+            }
+            return items.length ? [["LoRa", `<ul class="device-list">${items.map((x) => `<li>${x}</li>`).join("")}</ul>`]] : [];
+          })(),
+          ["USB", fmtList(devs.usb, (u) => `${escapeHtml(u.name || u.vid_pid || "")} <span class="muted tiny">${escapeHtml(u.vid_pid || "")}</span>`)],
+          ["Scanned", devs.ts ? new Date(devs.ts * 1000).toLocaleTimeString() : "—"],
+        ])
+      );
+    } else {
+      cards.push(
+        card("Devices", [
+          ["Status", '<span class="muted">waiting for agent scan…</span>'],
+        ])
+      );
+    }
+  }
   root.innerHTML = cards.join("");
   bindStationGpsForm(root, station);
 
@@ -1909,18 +1981,44 @@ function clearStationManageForm({ hideSetup = true } = {}) {
   document.getElementById("sm-status").textContent = "";
   if (hideSetup) {
     document.getElementById("station-setup-box").hidden = true;
+    activeSetupStationId = null;
+    activeSetupToken = null;
   }
 }
 
-function showStationSetupBox(stationId, cmd, token) {
+let activeSetupStationId = null;
+let activeSetupToken = null;
+
+function showStationSetupBox(stationId, { setupCommand = "", installCommand = "", token = "", ip = "" } = {}) {
   const box = document.getElementById("station-setup-box");
-  const pre = document.getElementById("station-setup-cmd");
-  const hint = document.getElementById("station-deploy-hint");
-  if (!box || !pre) return;
-  pre.textContent = cmd || "";
+  const cmdsWrap = document.getElementById("station-commands-wrap");
+  const installPre = document.getElementById("station-install-cmd");
+  const setupPre = document.getElementById("station-setup-cmd");
+  const targetInput = document.getElementById("sp-target");
+  const pwInput = document.getElementById("sp-password");
+  const hint = document.getElementById("sp-hint");
+  const status = document.getElementById("sp-status");
+  const out = document.getElementById("sp-output");
+  if (!box) return;
+  activeSetupStationId = stationId;
+  activeSetupToken = token || null;
+  if (targetInput && ip && !targetInput.value.trim()) {
+    targetInput.value = `pi@${ip}`;
+  }
+  if (pwInput) pwInput.value = "";
+  if (status) status.textContent = "";
+  if (out) {
+    out.textContent = "";
+    out.hidden = true;
+  }
+  const hasCmds = !!(setupCommand || installCommand);
+  if (cmdsWrap) cmdsWrap.hidden = !hasCmds;
+  if (installPre) installPre.textContent = installCommand || "";
+  if (setupPre) setupPre.textContent = setupCommand || "";
   if (hint) {
-    const hub = (cachedStatus && cachedStatus.main && cachedStatus.main.api) || window.location.origin;
-    hint.textContent = `Or deploy as a systemd service from the hub: RMLAB_STATION_TOKEN='${token || ""}' ./scripts/deploy-station.sh pi@<ip> ${stationId} ${hub}`;
+    hint.textContent = token
+      ? "Uses this station's newly generated token. Password is used once for ssh-copy-id and never stored. Remote user needs passwordless sudo."
+      : "Re-provisioning without a visible token automatically rotates the station token. Password is used once for ssh-copy-id and never stored.";
   }
   box.hidden = false;
 }
@@ -1945,7 +2043,15 @@ function openStationEditor(stationId) {
     document.getElementById("sm-desc").value = sw.description || "";
     document.getElementById("sm-edit-actions").hidden = false;
     document.getElementById("sm-status").textContent = "";
-    document.getElementById("station-setup-box").hidden = true;
+    const targetInput = document.getElementById("sp-target");
+    if (targetInput) targetInput.value = (sw.health && sw.health.ssh) || "";
+    if (sw.agent === "generic") {
+      showStationSetupBox(sw.id, { ip: (sw.health && sw.health.ip) || "" });
+    } else {
+      document.getElementById("station-setup-box").hidden = true;
+      activeSetupStationId = null;
+      activeSetupToken = null;
+    }
   } else {
     clearStationManageForm();
   }
@@ -2007,7 +2113,13 @@ function bindStationManageUi() {
       const hasSetup = !!(data.setup_command && data.station);
       clearStationManageForm({ hideSetup: !hasSetup });
       if (hasSetup) {
-        showStationSetupBox(data.station.id, data.setup_command, data.token);
+        const targetInput = document.getElementById("sp-target");
+        if (targetInput) targetInput.value = "";
+        showStationSetupBox(data.station.id, {
+          setupCommand: data.setup_command,
+          installCommand: data.install_command,
+          token: data.token,
+        });
       }
       status.textContent = editingId ? "Updated" : "Created";
       await loadStatus();
@@ -2038,7 +2150,11 @@ function bindStationManageUi() {
       const res = await fetch(`/api/stations/${encodeURIComponent(id)}/token`, { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-      showStationSetupBox(id, data.setup_command, data.token);
+      showStationSetupBox(id, {
+        setupCommand: data.setup_command,
+        installCommand: data.install_command,
+        token: data.token,
+      });
       status.textContent = "Token rotated";
       loadStatus();
     } catch (err) {
@@ -2055,14 +2171,77 @@ function bindStationManageUi() {
       await loadStatus();
     }
   });
-  document.getElementById("station-setup-copy").addEventListener("click", async () => {
-    const cmd = document.getElementById("station-setup-cmd").textContent || "";
+  const copyText = async (elId, label) => {
+    const cmd = (document.getElementById(elId)?.textContent) || "";
     const status = document.getElementById("sm-status");
     try {
       await navigator.clipboard.writeText(cmd);
-      status.textContent = "Copied command";
+      status.textContent = label;
     } catch (_err) {
       status.textContent = "Select and copy the command manually";
+    }
+  };
+  document.getElementById("station-setup-copy")?.addEventListener("click", () =>
+    copyText("station-setup-cmd", "Copied test command")
+  );
+  document.getElementById("station-install-copy")?.addEventListener("click", () =>
+    copyText("station-install-cmd", "Copied install command")
+  );
+  document.getElementById("sp-run")?.addEventListener("click", async () => {
+    const sid = activeSetupStationId || document.getElementById("sm-editing-id").value.trim();
+    const target = document.getElementById("sp-target").value.trim();
+    const pwEl = document.getElementById("sp-password");
+    const password = pwEl.value;
+    const copyKey = document.getElementById("sp-copy-key").checked;
+    const status = document.getElementById("sp-status");
+    const out = document.getElementById("sp-output");
+    const btn = document.getElementById("sp-run");
+    if (!sid) {
+      status.textContent = "Save or select a station first.";
+      return;
+    }
+    if (!target) {
+      status.textContent = "Enter an SSH target (e.g. pi@192.168.1.42).";
+      return;
+    }
+    btn.disabled = true;
+    status.textContent = "Provisioning over SSH…";
+    out.hidden = true;
+    out.textContent = "";
+    try {
+      const payload = { target, copy_ssh_key: copyKey };
+      if (password) payload.password = password;
+      if (activeSetupToken) payload.token = activeSetupToken;
+      pwEl.value = "";
+      const res = await fetch(`/api/stations/${encodeURIComponent(sid)}/provision`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      if (data.token_rotated && data.token) {
+        showStationSetupBox(sid, {
+          setupCommand: data.setup_command,
+          installCommand: data.install_command,
+          token: data.token,
+        });
+      }
+      const notes = ["Provisioned successfully."];
+      if (data.ssh_key_installed) notes.push("SSH key installed.");
+      if (data.token_rotated) notes.push("Token rotated.");
+      status.textContent = notes.join(" ");
+      if (data.output) {
+        out.textContent = data.output;
+        out.hidden = false;
+      }
+      await loadStatus();
+    } catch (err) {
+      status.textContent = "Provisioning failed.";
+      out.textContent = err.message || String(err);
+      out.hidden = false;
+    } finally {
+      btn.disabled = false;
     }
   });
 }

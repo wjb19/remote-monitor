@@ -287,17 +287,21 @@ def _pb_varint(buf: bytes, i: int) -> tuple[int, int]:
 
 
 def _gateway_stats(topic: str, payload: bytes, ts: float) -> list[dict]:
+    gateway_id = _gateway_id(topic)
+    if not gateway_id:
+        return []
+    tags = {"gateway_id": gateway_id, "transport": "lorawan"}
     msg = _loads(payload)
     if not msg:
-        return []
-    tags = {"gateway_id": _gateway_id(topic)}
+        return [{"metric": "gateway.stats", "ts": ts, "value": 1.0, "tags": tags}]
     rx = msg.get("rxPacketsReceived")
     if rx is None:
         stats = msg.get("stats") or {}
         rx = stats.get("rxPacketsReceived") if isinstance(stats, dict) else None
-    if rx is None:
-        return []
-    return [{"metric": "gateway.rx_total", "ts": ts, "value": float(rx), "tags": tags}]
+    points = [{"metric": "gateway.stats", "ts": ts, "value": 1.0, "tags": tags}]
+    if rx is not None:
+        points.append({"metric": "gateway.rx_total", "ts": ts, "value": float(rx), "tags": tags})
+    return points
 
 
 def _gateway_id(topic: str) -> str:

@@ -1561,11 +1561,36 @@ async def api_photos_upload(
     captured_ts: str | None = Form(default=None),
     source: str | None = Form(default="upload"),
     camera_id: str | None = Form(default=None),
+    latitude: float | None = Form(default=None),
+    longitude: float | None = Form(default=None),
+    altitude_m: float | None = Form(default=None),
+    accuracy_m: float | None = Form(default=None),
+    create_feature: bool = Form(default=False),
+    feature_name: str | None = Form(default=None),
 ) -> dict:
     data = await file.read()
     if not data:
         raise HTTPException(400, "empty file")
+    if (latitude is None) != (longitude is None):
+        raise HTTPException(400, "provide both latitude and longitude, or omit both")
+    if latitude is not None and (latitude < -90.0 or latitude > 90.0):
+        raise HTTPException(400, "latitude must be between -90 and 90")
+    if longitude is not None and (longitude < -180.0 or longitude > 180.0):
+        raise HTTPException(400, "longitude must be between -180 and 180")
     stamp = float(captured_ts) if captured_ts else time.time()
+    meta: dict[str, Any] = {"upload_filename": file.filename}
+    if latitude is not None and longitude is not None:
+        loc: dict[str, Any] = {
+            "latitude": float(latitude),
+            "longitude": float(longitude),
+            "source": (source or "upload").strip() or "upload",
+            "ts": stamp,
+        }
+        if altitude_m is not None:
+            loc["altitude_m"] = float(altitude_m)
+        if accuracy_m is not None:
+            loc["accuracy_m"] = float(accuracy_m)
+        meta["location"] = loc
     try:
         photo = photos.ingest_bytes(
             data,
@@ -1576,12 +1601,28 @@ async def api_photos_upload(
             mime=file.content_type,
             note=note,
             tags=tags,
-            meta={"upload_filename": file.filename},
+            meta=meta,
             ext=Path(file.filename or "").suffix or None,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"ok": True, "photo": photo}
+    resp: dict[str, Any] = {"ok": True, "photo": photo}
+    if create_feature and latitude is not None and longitude is not None:
+        clean_note = (note or "").strip()
+        fname = (feature_name or "").strip() or (clean_note[:60] if clean_note else f"Photo #{photo['id']}")
+        feature = telemetry.add_map_feature(
+            {
+                "name": fname,
+                "description": clean_note,
+                "marker_type": "camera",
+                "latitude": float(latitude),
+                "longitude": float(longitude),
+                "altitude_m": float(altitude_m) if altitude_m is not None else None,
+                "meta": {"photo_id": photo["id"], "photo_url": photo.get("url")},
+            }
+        )
+        resp["feature"] = feature
+    return resp
 
 
 @app.get("/api/photos/{photo_id}")
